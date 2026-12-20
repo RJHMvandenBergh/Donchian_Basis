@@ -2,7 +2,7 @@
 //| Donchian_Basis.mq5 - standaard Donchian-breakout, long en/of short|
 //| Geen stoploss, take profit, filters of trailing.                 |
 //+------------------------------------------------------------------+
-#property version "1.10"
+#property version "1.21"
 #include <Trade\Trade.mqh>
 
 input group "Donchian"
@@ -15,10 +15,378 @@ input bool   TradeShort  = false;   // TradeShort
 input double Lots        = 0.10;    // Vaste lotgrootte
 input long   MagicNumber = 260002;  // Magic number
 
+input group "Logging"
+input bool   EnableLog   = false;           // EnableLog: CSV-logboek schrijven
+input string LogPrefix   = "DonchianLog";   // LogPrefix: begin van de bestandsnamen
+
 CTrade   trade;
 datetime lastBar   = 0;
 int      pendEntry = 0;      // +1 = long openen, -1 = short openen
 bool     pendExit  = false;
+
+//+------------------------------------------------------------------+
+//| LOGGING (alleen actief met EnableLog = true)                     |
+//| Dit blok leest alleen; het verandert nooit de handelslogica.     |
+//+------------------------------------------------------------------+
+#define EA_VERSION "1.21"
+#define LOG_FORMAT_VERSION "2"
+
+struct TrackedPos
+  {
+   bool     active, partial;     // partial = bot is gestart terwijl de positie al openstond
+   ulong    id;
+   long     type;
+   double   lots, entryPrice, signalPrice, atrPoints, spreadPoints, slippagePoints, mfe, mae;
+   datetime entryTime, mfeTime, maeTime, signalBar;   // bar waarin de MFE / MAE bereikt werd
+   int      entryOffset;
+  };
+
+TrackedPos g_pos;
+string     g_runId       = "";
+bool       g_eaClosing   = false;   // de EA heeft zelf een sluiting verstuurd
+double     g_expected    = 0;       // verwachte prijs bij het versturen van de order
+double     g_pendSignal  = 0;       // kanaalniveau van het signaal
+double     g_pendAtr     = 0;       // ATR(14) in punten op de signaalbar
+datetime   g_day         = 0;
+double     g_lastBal = 0, g_lastEq = 0;
+int        g_lastOpen    = 0;
+datetime   g_startServer = 0;
+datetime   g_pendSignalBar = 0;   // opentijd van de signaalbar
+double     g_initialBalance = 0;
+int        g_startOffsetSec = 0;
+
+string RunsHeader()
+  {
+   return "run_id,start_time_server,start_time_utc,server_gmt_offset_hours,ea_name,ea_version,log_format_version,mode,"
+          "broker,server,account_currency,initial_balance_usd,leverage,symbol,timeframe,digits,point_size,"
+          "contract_size,tick_value,EntryLength,ExitLength,TradeLong,TradeShort,Lots,MagicNumber,"
+          "EnableLog,LogPrefix,test_from,test_to";
+  }
+
+string TradesHeader()
+  {
+   return "run_id,ticket,direction,lots,entry_time_server,entry_time_utc,exit_time_server,exit_time_utc,"
+          "duration_bars,signal_bar_time_server,signal_price,entry_price,slippage_points,exit_price,exit_reason,spread_at_entry_points,"
+          "atr14_at_entry_points,mfe_points,mae_points,bars_to_mfe,bars_to_mae,mfe_atr,mae_atr,profit_gross_usd,commission_usd,"
+          "swap_usd,profit_net_usd,balance_after_usd";
+  }
+
+string DailyHeader() { return "run_id,date,balance_usd,equity_usd,open_positions"; }
+
+string FRuns()   { return LogPrefix + "_runs.csv"; }
+string FTrades() { return LogPrefix + "_trades.csv"; }
+string FDaily()  { return LogPrefix + "_daily.csv"; }
+string FReadme() { return LogPrefix + "_README.md"; }
+
+//--- opmaak -----------------------------------------------------------
+string Ts(datetime t)
+  {
+   MqlDateTime d;
+   TimeToStruct(t, d);
+   return StringFormat("%04d-%02d-%02d %02d:%02d:%02d", d.year, d.mon, d.day, d.hour, d.min, d.sec);
+  }
+
+string TsCompact(datetime t)
+  {
+   MqlDateTime d;
+   TimeToStruct(t, d);
+   return StringFormat("%04d%02d%02d_%02d%02d%02d", d.year, d.mon, d.day, d.hour, d.min, d.sec);
+  }
+
+int    ServerOffset()          { return (int)(TimeTradeServer() - TimeGMT()); }
+// In de tester is servertijd gelijk aan UTC (TimeGMT kent geen tijdzone): daar blijft UTC leeg.
+string Utc(datetime t, int off) { return MQLInfoInteger(MQL_TESTER) ? "" : Ts(t - off); }
+string Num(double v, int digits) { return DoubleToString(v, digits); }
+string Bool(bool b)            { return b ? "true" : "false"; }
+
+string Q(string v)
+  {
+   if(StringFind(v, ",") < 0 && StringFind(v, "\"") < 0 && StringFind(v, "\n") < 0)
+      return v;
+   StringReplace(v, "\"", "\"\"");
+   return "\"" + v + "\"";
+  }
+
+//--- bestanden --------------------------------------------------------
+void AppendText(const string file, const string text)
+  {
+   int h = FileOpen(file, FILE_READ | FILE_WRITE | FILE_BIN | FILE_COMMON | FILE_SHARE_READ | FILE_SHARE_WRITE);
+   if(h == INVALID_HANDLE)
+     {
+      PrintFormat("Log: openen mislukt (%s): %d", file, GetLastError());
+      return;
+     }
+   FileSeek(h, 0, SEEK_END);
+   uchar a[];
+   int n = StringToCharArray(text, a, 0, WHOLE_ARRAY, CP_UTF8);
+   if(n > 1)
+      FileWriteArray(h, a, 0, n - 1);
+   FileFlush(h);
+   FileClose(h);
+  }
+
+// Maakt het bestand met kopregel aan; een bestand met een andere kopregel wordt hernoemd.
+void EnsureCsv(const string file, const string header)
+  {
+   if(FileIsExist(file, FILE_COMMON))
+     {
+      int h = FileOpen(file, FILE_READ | FILE_TXT | FILE_ANSI | FILE_COMMON | FILE_SHARE_READ | FILE_SHARE_WRITE);
+      string first = "";
+      if(h != INVALID_HANDLE)
+        {
+         first = FileReadString(h);
+         FileClose(h);
+        }
+      StringTrimRight(first);
+      if(first == header)
+         return;
+      string old = StringSubstr(file, 0, StringLen(file) - 4) + "_oud_" + IntegerToString((long)GetTickCount64()) + ".csv";
+      FileMove(file, FILE_COMMON, old, FILE_COMMON);
+      PrintFormat("Log: %s had een andere kopregel en is hernoemd naar %s", file, old);
+     }
+   AppendText(file, header + "\n");
+  }
+
+void WriteReadme()
+  {
+   string t = ReadmeText();
+   if(FileIsExist(FReadme(), FILE_COMMON))
+     {
+      int h = FileOpen(FReadme(), FILE_READ | FILE_BIN | FILE_COMMON | FILE_SHARE_READ | FILE_SHARE_WRITE);
+      if(h != INVALID_HANDLE)
+        {
+         uchar b[];
+         FileReadArray(h, b);
+         FileClose(h);
+         if(CharArrayToString(b, 0, WHOLE_ARRAY, CP_UTF8) == t)
+            return;               // inhoud ongewijzigd
+        }
+     }
+   int h2 = FileOpen(FReadme(), FILE_WRITE | FILE_BIN | FILE_COMMON | FILE_SHARE_READ | FILE_SHARE_WRITE);
+   if(h2 == INVALID_HANDLE)
+      return;
+   uchar a[];
+   int n = StringToCharArray(t, a, 0, WHOLE_ARRAY, CP_UTF8);
+   if(n > 1)
+      FileWriteArray(h2, a, 0, n - 1);
+   FileClose(h2);
+  }
+
+//--- runs.csv ---------------------------------------------------------
+void WriteRun(const bool tester)
+  {
+   string mode = "live";
+   if(tester)
+      mode = "tester";
+   else
+      if(AccountInfoInteger(ACCOUNT_TRADE_MODE) == ACCOUNT_TRADE_MODE_DEMO)
+         mode = "demo";
+   string f = StringFormat("%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%I64d,%s,%s,%d,%s,%s,%s,", g_runId, Ts(g_startServer),
+                           Utc(g_startServer, g_startOffsetSec), MQLInfoInteger(MQL_TESTER) ? "" : Num(g_startOffsetSec / 3600.0, 1),
+                           Q(MQL5InfoString(MQL5_PROGRAM_NAME)), EA_VERSION, LOG_FORMAT_VERSION, mode,
+                           Q(AccountInfoString(ACCOUNT_COMPANY)), Q(AccountInfoString(ACCOUNT_SERVER)),
+                           Q(AccountInfoString(ACCOUNT_CURRENCY)), Num(g_initialBalance, 2), AccountInfoInteger(ACCOUNT_LEVERAGE), _Symbol,
+                           StringSubstr(EnumToString((ENUM_TIMEFRAMES)_Period), 7), _Digits, Num(_Point, _Digits),
+                           Num(SymbolInfoDouble(_Symbol, SYMBOL_TRADE_CONTRACT_SIZE), 2),
+                           Num(SymbolInfoDouble(_Symbol, SYMBOL_TRADE_TICK_VALUE), 5));
+   f += StringFormat("%d,%d,%s,%s,%s,%I64d,%s,%s,", EntryLength, ExitLength, Bool(TradeLong), Bool(TradeShort),
+                     Num(Lots, 2), MagicNumber, Bool(EnableLog), Q(LogPrefix));
+   f += tester ? StringFormat("%s,%s", Ts(g_startServer), Ts(TimeCurrent())) : ",";
+   AppendText(FRuns(), f + "\n");
+  }
+
+//--- start ------------------------------------------------------------
+void LogInit()
+  {
+   bool tester = (bool)MQLInfoInteger(MQL_TESTER);
+   g_startServer    = TimeCurrent() > 0 ? TimeCurrent() : TimeTradeServer();
+   g_startOffsetSec = ServerOffset();
+   g_initialBalance = AccountInfoDouble(ACCOUNT_BALANCE);
+   g_runId = TsCompact(g_startServer) + "_" + IntegerToString(MagicNumber);
+   if(tester)
+      g_runId += "_t" + IntegerToString((long)(GetTickCount64() % 100000000));
+   ZeroMemory(g_pos);
+   g_eaClosing = false;
+   g_day = 0;
+   EnsureCsv(FRuns(), RunsHeader());
+   EnsureCsv(FTrades(), TradesHeader());
+   EnsureCsv(FDaily(), DailyHeader());
+   WriteReadme();
+   ulong tk = OwnPosition();       // bot herstart terwijl er al een positie openstaat
+   if(tk > 0)
+     {
+      g_pos.active      = true;
+      g_pos.partial     = true;
+      g_pos.id          = (ulong)PositionGetInteger(POSITION_IDENTIFIER);
+      g_pos.type        = PositionGetInteger(POSITION_TYPE);
+      g_pos.lots        = PositionGetDouble(POSITION_VOLUME);
+      g_pos.entryPrice  = PositionGetDouble(POSITION_PRICE_OPEN);
+      g_pos.entryTime   = (datetime)PositionGetInteger(POSITION_TIME);
+      g_pos.entryOffset = g_startOffsetSec;
+     }
+   if(!tester)
+      WriteRun(false);               // in de tester pas aan het einde: dan is test_to bekend
+  }
+
+//--- signaal ----------------------------------------------------------
+void CaptureSignal(const int dir)
+  {
+   g_pendSignal    = 0;
+   g_pendAtr       = 0;
+   g_pendSignalBar = iTime(_Symbol, _Period, 1);
+   if(dir > 0)
+     {
+      int i = iHighest(_Symbol, _Period, MODE_HIGH, EntryLength, 2);
+      if(i >= 0)
+         g_pendSignal = iHigh(_Symbol, _Period, i);
+     }
+   else
+     {
+      int i = iLowest(_Symbol, _Period, MODE_LOW, EntryLength, 2);
+      if(i >= 0)
+         g_pendSignal = iLow(_Symbol, _Period, i);
+     }
+   MqlRates r[];
+   ArraySetAsSeries(r, true);
+   if(CopyRates(_Symbol, _Period, 1, 15, r) == 15)
+     {
+      double sum = 0;
+      for(int i = 0; i < 14; i++)
+         sum += MathMax(r[i].high, r[i + 1].close) - MathMin(r[i].low, r[i + 1].close);
+      g_pendAtr = sum / 14.0 / _Point;
+     }
+  }
+
+//--- elke tick: MFE/MAE en dagstand ------------------------------------
+void WriteDaily()
+  {
+   MqlDateTime d;
+   TimeToStruct(g_day, d);
+   AppendText(FDaily(), StringFormat("%s,%04d-%02d-%02d,%s,%s,%d\n", g_runId, d.year, d.mon, d.day,
+                                     Num(g_lastBal, 2), Num(g_lastEq, 2), g_lastOpen));
+  }
+
+void LogTick()
+  {
+   datetime now = TimeCurrent();
+   datetime day = now - now % 86400;
+   if(g_day == 0)
+      g_day = day;
+   else
+      if(day != g_day)
+        {
+         WriteDaily();               // stand op de laatste tick van de vorige dag
+         g_day = day;
+        }
+   g_lastBal  = AccountInfoDouble(ACCOUNT_BALANCE);
+   g_lastEq   = AccountInfoDouble(ACCOUNT_EQUITY);
+   g_lastOpen = g_pos.active ? 1 : 0;
+   if(!g_pos.active || g_pos.partial)
+      return;
+   MqlTick tk;
+   if(!SymbolInfoTick(_Symbol, tk))
+      return;
+   double fav, adv;
+   if(g_pos.type == POSITION_TYPE_BUY)
+     {
+      fav = (tk.bid - g_pos.entryPrice) / _Point;
+      adv = (g_pos.entryPrice - tk.bid) / _Point;
+     }
+   else
+     {
+      fav = (g_pos.entryPrice - tk.ask) / _Point;
+      adv = (tk.ask - g_pos.entryPrice) / _Point;
+     }
+   if(fav > g_pos.mfe)
+     {
+      g_pos.mfe     = fav;
+      g_pos.mfeTime = iTime(_Symbol, _Period, 0);
+     }
+   if(adv > g_pos.mae)
+     {
+      g_pos.mae     = adv;
+      g_pos.maeTime = iTime(_Symbol, _Period, 0);
+     }
+  }
+
+//--- trades.csv -------------------------------------------------------
+string ReasonText(const long r)
+  {
+   switch((int)r)
+     {
+      case DEAL_REASON_SL:     return "stop_loss";
+      case DEAL_REASON_TP:     return "take_profit";
+      case DEAL_REASON_SO:     return "stop_out";
+      case DEAL_REASON_CLIENT:
+         if(MQLInfoInteger(MQL_TESTER))
+            return "end_of_test";   // de tester sluit open posities bij het einde
+         return "manual";
+      case DEAL_REASON_MOBILE:
+      case DEAL_REASON_WEB:    return "manual";
+      case DEAL_REASON_EXPERT:
+         if(g_eaClosing)
+            return "channel_exit";
+         return MQLInfoInteger(MQL_TESTER) ? "end_of_test" : "other_expert";
+     }
+   return "other";
+  }
+
+// Schrijft de trade als de positie volledig gesloten is. Geeft true als dat gelukt is.
+bool LogClosed()
+  {
+   if(!HistorySelectByPosition(g_pos.id))
+      return false;
+   double gross = 0, comm = 0, swap = 0, exitVol = 0, exitSum = 0;
+   datetime exitT = 0;
+   long reason = -1;
+   int n = HistoryDealsTotal();
+   for(int i = 0; i < n; i++)
+     {
+      ulong d = HistoryDealGetTicket(i);
+      gross += HistoryDealGetDouble(d, DEAL_PROFIT);
+      comm  += HistoryDealGetDouble(d, DEAL_COMMISSION) + HistoryDealGetDouble(d, DEAL_FEE);
+      swap  += HistoryDealGetDouble(d, DEAL_SWAP);
+      long e = HistoryDealGetInteger(d, DEAL_ENTRY);
+      if(e == DEAL_ENTRY_OUT || e == DEAL_ENTRY_OUT_BY)
+        {
+         double v = HistoryDealGetDouble(d, DEAL_VOLUME);
+         exitVol += v;
+         exitSum += v * HistoryDealGetDouble(d, DEAL_PRICE);
+         exitT    = (datetime)HistoryDealGetInteger(d, DEAL_TIME);
+         reason   = HistoryDealGetInteger(d, DEAL_REASON);
+        }
+     }
+   if(exitVol <= 0 || exitVol < g_pos.lots - 1e-8)
+      return false;
+   double exitPrice = exitSum / exitVol;
+   int exitOff = ServerOffset();
+   int bars = iBarShift(_Symbol, _Period, g_pos.entryTime, false) - iBarShift(_Symbol, _Period, exitT, false);
+   bool buy = (g_pos.type == POSITION_TYPE_BUY);
+   bool full = !g_pos.partial;
+   string atrP = (full && g_pos.atrPoints > 0) ? Num(g_pos.atrPoints, 1) : "";
+   string mfeA = (full && g_pos.atrPoints > 0) ? Num(g_pos.mfe / g_pos.atrPoints, 3) : "";
+   string maeA = (full && g_pos.atrPoints > 0) ? Num(g_pos.mae / g_pos.atrPoints, 3) : "";
+   int shEntry = iBarShift(_Symbol, _Period, g_pos.entryTime, false);
+   string barsMfe = full ? IntegerToString(shEntry - iBarShift(_Symbol, _Period, g_pos.mfeTime, false)) : "";
+   string barsMae = full ? IntegerToString(shEntry - iBarShift(_Symbol, _Period, g_pos.maeTime, false)) : "";
+   string line = StringFormat("%s,%I64u,%s,%s,%s,%s,%s,%s,%d,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s\n",
+                              g_runId, g_pos.id, buy ? "buy" : "sell", Num(g_pos.lots, 2),
+                              Ts(g_pos.entryTime), Utc(g_pos.entryTime, g_pos.entryOffset), Ts(exitT), Utc(exitT, exitOff),
+                              bars,
+                              (full && g_pos.signalBar > 0) ? Ts(g_pos.signalBar) : "",
+                              (full && g_pos.signalPrice > 0) ? Num(g_pos.signalPrice, _Digits) : "",
+                              Num(g_pos.entryPrice, _Digits),
+                              full ? Num(g_pos.slippagePoints, 1) : "",
+                              Num(exitPrice, _Digits), ReasonText(reason),
+                              full ? Num(g_pos.spreadPoints, 1) : "",
+                              atrP,
+                              full ? Num(g_pos.mfe, 1) : "", full ? Num(g_pos.mae, 1) : "", barsMfe, barsMae, mfeA, maeA,
+                              Num(gross, 2), Num(comm, 2), Num(swap, 2), Num(gross + comm + swap, 2),
+                              Num(AccountInfoDouble(ACCOUNT_BALANCE), 2));
+   AppendText(FTrades(), line);
+   g_eaClosing = false;
+   return true;
+  }
 
 //+------------------------------------------------------------------+
 int OnInit()
@@ -30,6 +398,8 @@ int OnInit()
    lastBar   = 0;
    pendEntry = 0;
    pendExit  = false;
+   if(EnableLog)
+      LogInit();
    return INIT_SUCCEEDED;
   }
 
@@ -84,11 +454,15 @@ void CheckSignal()
    else
       if(TradeShort && CloseBelow(EntryLength))
          pendEntry = -1;
+   if(EnableLog && pendEntry != 0)
+      CaptureSignal(pendEntry);
   }
 
 //+------------------------------------------------------------------+
 void OnTick()
   {
+   if(EnableLog)
+      LogTick();
    datetime bar = iTime(_Symbol, _Period, 0);
    if(bar == 0)
       return;
@@ -108,6 +482,8 @@ void OnTick()
    if(pendExit)
      {
       ulong ticket = OwnPosition();
+      if(ticket > 0 && EnableLog)
+         g_eaClosing = true;
       if(ticket > 0 && !(trade.PositionClose(ticket) && trade.ResultRetcode() == TRADE_RETCODE_DONE))
          return;             // eerst sluiten, dan pas eventueel draaien
       pendExit = false;
@@ -118,10 +494,170 @@ void OnTick()
          pendEntry = 0;
       else
         {
+         if(EnableLog)
+            g_expected = SymbolInfoDouble(_Symbol, pendEntry > 0 ? SYMBOL_ASK : SYMBOL_BID);
          bool sent = (pendEntry > 0) ? trade.Buy(Lots, _Symbol) : trade.Sell(Lots, _Symbol);
          if(sent && trade.ResultRetcode() == TRADE_RETCODE_DONE)
             pendEntry = 0;
         }
      }
+  }
+
+//+------------------------------------------------------------------+
+//| LOGGING: events (alleen actief met EnableLog = true)             |
+//+------------------------------------------------------------------+
+void OnTradeTransaction(const MqlTradeTransaction &t, const MqlTradeRequest &rq, const MqlTradeResult &rs)
+  {
+   if(!EnableLog || t.type != TRADE_TRANSACTION_DEAL_ADD || !HistoryDealSelect(t.deal))
+      return;
+   long   e   = HistoryDealGetInteger(t.deal, DEAL_ENTRY);
+   ulong  pid = (ulong)HistoryDealGetInteger(t.deal, DEAL_POSITION_ID);
+   if(e == DEAL_ENTRY_IN)
+     {
+      if(g_pos.active || HistoryDealGetString(t.deal, DEAL_SYMBOL) != _Symbol ||
+         HistoryDealGetInteger(t.deal, DEAL_MAGIC) != MagicNumber)
+         return;
+      bool buy = (HistoryDealGetInteger(t.deal, DEAL_TYPE) == DEAL_TYPE_BUY);
+      ZeroMemory(g_pos);
+      g_pos.active      = true;
+      g_pos.id          = pid;
+      g_pos.type        = buy ? POSITION_TYPE_BUY : POSITION_TYPE_SELL;
+      g_pos.lots        = HistoryDealGetDouble(t.deal, DEAL_VOLUME);
+      g_pos.entryPrice  = HistoryDealGetDouble(t.deal, DEAL_PRICE);
+      g_pos.entryTime   = (datetime)HistoryDealGetInteger(t.deal, DEAL_TIME);
+      g_pos.entryOffset = ServerOffset();
+      g_pos.signalPrice = g_pendSignal;
+      g_pos.signalBar   = g_pendSignalBar;
+      g_pos.mfeTime     = g_pos.entryTime;
+      g_pos.maeTime     = g_pos.entryTime;
+      g_pos.atrPoints   = g_pendAtr;
+      g_pos.slippagePoints = g_expected > 0 ? (buy ? g_pos.entryPrice - g_expected : g_expected - g_pos.entryPrice) / _Point : 0;
+      MqlTick tk;
+      if(SymbolInfoTick(_Symbol, tk))
+         g_pos.spreadPoints = (tk.ask - tk.bid) / _Point;
+      return;
+     }
+   if(g_pos.active && pid == g_pos.id && (e == DEAL_ENTRY_OUT || e == DEAL_ENTRY_OUT_BY))
+      if(LogClosed())
+         g_pos.active = false;
+  }
+
+void OnDeinit(const int reason)
+  {
+   if(!EnableLog)
+      return;
+   if(g_pos.active && LogClosed())      // in de tester: gesloten bij het einde van de test
+      g_pos.active = false;
+   g_lastBal  = AccountInfoDouble(ACCOUNT_BALANCE);   // eindstand, na eventuele sluiting
+   g_lastEq   = AccountInfoDouble(ACCOUNT_EQUITY);
+   g_lastOpen = g_pos.active ? 1 : 0;
+   if(g_day != 0)
+      WriteDaily();
+   if(MQLInfoInteger(MQL_TESTER))
+      WriteRun(true);
+  }
+
+//+------------------------------------------------------------------+
+//| README-tekst (alleen ASCII)                                      |
+//+------------------------------------------------------------------+
+string ReadmeText()
+  {
+   string p = LogPrefix;
+   string t = "";
+   t += "# Donchian_Basis logboek\n\n";
+   t += "Dit logboek wordt geschreven door de EA Donchian_Basis (versie " + EA_VERSION + ") als EnableLog = true. ";
+   t += "De bestanden staan in de map Terminal\\Common\\Files van MetaTrader 5, zodat de Strategy Tester en een live/demo-grafiek ";
+   t += "dezelfde bestanden gebruiken. Nieuwe regels worden steeds toegevoegd; de kopregel staat alleen bovenaan een nieuw bestand. ";
+   t += "Heeft een bestaand CSV-bestand een andere kopregel (bijvoorbeeld door een nieuwe EA-versie), dan wordt het hernoemd naar ";
+   t += "<naam>_oud_<getal>.csv en begint er een nieuw bestand.\n\n";
+   t += "## Wat doet de bot?\n\n";
+   t += "Donchian-breakout op de gekozen grafiek en timeframe. Alles wordt beoordeeld op **afgesloten bars**; de lopende bar telt nooit mee. ";
+   t += "Uitgevoerd wordt op de open van de volgende bar. Er is maximaal een positie tegelijk. Er is geen stoploss, take profit of trailing.\n\n";
+   t += "- **Long instappen** (alleen als TradeLong = true): de bar sluit boven de hoogste high van de vorige EntryLength bars.\n";
+   t += "- **Long sluiten**: de bar sluit onder de laagste low van de vorige ExitLength bars.\n";
+   t += "- **Short instappen** (alleen als TradeShort = true): de bar sluit onder de laagste low van de vorige EntryLength bars.\n";
+   t += "- **Short sluiten**: de bar sluit boven de hoogste high van de vorige ExitLength bars.\n\n";
+   t += "## Bestanden en koppeling\n\n";
+   t += "| Bestand | Inhoud |\n|---|---|\n";
+   t += "| " + p + "_runs.csv | een regel per start van de bot (instellingen en omgeving) |\n";
+   t += "| " + p + "_trades.csv | een regel per afgesloten trade |\n";
+   t += "| " + p + "_daily.csv | een regel per handelsdag met balans en equity aan het eind van de dag |\n";
+   t += "| " + p + "_README.md | dit bestand |\n\n";
+   t += "Koppeling: **run_id** staat in alle drie de CSV-bestanden. Met run_id weet je bij elke trade en elke dagregel met welke instellingen en ";
+   t += "welke start ze horen. In de tester krijgt run_id ook een willekeurig achtervoegsel (_t...), zodat twee tests met dezelfde periode ";
+   t += "niet dezelfde run_id krijgen. Draai geen parallelle tests (optimalisatie) met dezelfde LogPrefix: ze schrijven dan door elkaar.\n\n";
+   t += "## Algemene afspraken\n\n";
+   t += "- Scheidingsteken is een komma, decimaalteken een punt, geen duizendtalscheiding. Tekst met een komma staat tussen aanhalingstekens.\n";
+   t += "- Tijden zijn YYYY-MM-DD HH:MM:SS. Kolommen met _server zijn **servertijd van de broker** (de tijd in het MT5-koersvenster). ";
+   t += "Kolommen met _utc zijn dezelfde tijd omgerekend naar UTC met het verschil tussen server en UTC op dat moment (zomer- en wintertijd van de broker verschillen). ";
+   t += "**In de Strategy Tester zijn de UTC-kolommen en server_gmt_offset_hours leeg**: de tester kent geen tijdzone (TimeGMT is daar gelijk aan servertijd), dus een omrekening zou niets betekenen. Gebruik in de tester de servertijd. ";
+   t += "In server_gmt_offset_hours staat dat verschil in uren bij de start van de bot.\n";
+   t += "- Kolommen met _usd zijn in de **rekeningvaluta** (account_currency in runs.csv), ook al is dat niet per se USD.\n";
+   t += "- Een lege cel betekent: onbekend of niet van toepassing.\n";
+   t += "- De tijd in de tester is gesimuleerd; mode = tester in runs.csv.\n\n";
+   t += "## runs.csv\n\n";
+   t += "| Kolom | Betekenis |\n|---|---|\n";
+   t += "| run_id | uniek nummer: starttijd (servertijd) + magic number, in de tester + een willekeurig getal |\n";
+   t += "| log_format_version | versie van de kolomindeling van deze logbestanden (nu 2). Verandert als er kolommen bijkomen of wijzigen, zodat je oude en nieuwe logs kunt onderscheiden |\n";
+   t += "| start_time_server / start_time_utc | tijdstip van de start (in de tester: begin van de test) |\n";
+   t += "| server_gmt_offset_hours | verschil servertijd min UTC in uren bij de start, bijvoorbeeld 2.0 of 3.0 |\n";
+   t += "| ea_name / ea_version | naam en versie van de EA |\n";
+   t += "| mode | live, demo of tester |\n";
+   t += "| broker / server / account_currency | brokernaam, handelsserver en rekeningvaluta |\n";
+   t += "| initial_balance_usd | saldo van de rekening (in de rekeningvaluta) bij de start; in de tester het startkapitaal |\n";
+   t += "| leverage | hefboom van de rekening, bijvoorbeeld 500 (betekent 1:500) |\n";
+   t += "| symbol / timeframe | instrument en timeframe, bijvoorbeeld XAUUSD en H4 |\n";
+   t += "| digits | aantal decimalen van de prijs van het symbool, bijvoorbeeld 2 |\n";
+   t += "| point_size | grootte van een punt in prijseenheden, bijvoorbeeld 0.01. Alle kolommen met _points zijn in deze eenheid |\n";
+   t += "| contract_size | contractgrootte: eenheden van het instrument per 1,00 lot (bij goud 100 ounce) |\n";
+   t += "| tick_value | winst of verlies in rekeningvaluta per 1,00 lot bij een koersverandering van een tick (tick_size, meestal gelijk aan point_size) |\n";
+   t += "| EntryLength, ExitLength, TradeLong, TradeShort, Lots, MagicNumber, EnableLog, LogPrefix | de invoerparameters van de EA, een kolom per parameter met de parameternaam als kolomnaam |\n";
+   t += "| test_from / test_to | alleen in de tester: begin en eind van de test in servertijd. De regel wordt in de tester pas aan het einde van de test geschreven, omdat dan pas bekend is waar de test eindigt |\n\n";
+   t += "## trades.csv\n\n";
+   t += "Een regel per trade, geschreven zodra de positie volledig gesloten is (ook bij handmatig sluiten in MT5). ";
+   t += "Een positie die nog open is wanneer je de EA van de grafiek haalt, komt pas in het logboek als hij later alsnog sluit terwijl de EA draait.\n\n";
+   t += "| Kolom | Eenheid | Betekenis |\n|---|---|---|\n";
+   t += "| run_id | | koppeling met runs.csv |\n";
+   t += "| ticket | | positienummer in MT5 |\n";
+   t += "| direction | buy / sell | long of short |\n";
+   t += "| lots | lot | omvang |\n";
+   t += "| entry_time_server / entry_time_utc | tijd | moment van instappen |\n";
+   t += "| exit_time_server / exit_time_utc | tijd | moment van sluiten |\n";
+   t += "| duration_bars | bars | aantal bars tussen entry en exit op het gekozen timeframe |\n";
+   t += "| signal_bar_time_server | tijd | opentijd (servertijd) van de bar waarvan de slotkoers het signaal gaf. De trade start op de open van de bar daarna |\n";
+   t += "| signal_price | prijs | het kanaalniveau dat doorbroken werd (hoogste high van de vorige EntryLength bars bij buy, laagste low bij sell) |\n";
+   t += "| entry_price | prijs | werkelijke instapprijs |\n";
+   t += "| slippage_points | punten | instapprijs min de koers op het moment van versturen. Positief = slechter dan verwacht, negatief = beter |\n";
+   t += "| exit_price | prijs | werkelijke sluitprijs |\n";
+   t += "| exit_reason | tekst | channel_exit (de bot sloot op het exit-kanaal), stop_loss, take_profit, stop_out, manual (handmatig), end_of_test (positie gesloten bij het einde van de test), other_expert of other |\n";
+   t += "| spread_at_entry_points | punten | ask min bid bij het instappen |\n";
+   t += "| atr14_at_entry_points | punten | ATR(14) op de signaalbar, alleen ter informatie; de bot gebruikt hem niet |\n";
+   t += "| mfe_points | punten | Maximum Favorable Excursion: grootste winst op papier tijdens de trade, vanaf de instapprijs, als positief getal. Bijgehouden per tick: bij buy de bid, bij sell de ask |\n";
+   t += "| mae_points | punten | Maximum Adverse Excursion: grootste verlies op papier tijdens de trade, vanaf de instapprijs, als positief getal |\n";
+   t += "| bars_to_mfe | bars | hoeveel bars na de entry-bar de MFE bereikt werd (0 = nog in de bar van de entry). Bij een gelijke stand telt de eerste keer |\n";
+   t += "| bars_to_mae | bars | hetzelfde voor de MAE |\n";
+   t += "| mfe_atr / mae_atr | ATR | mfe_points en mae_points gedeeld door atr14_at_entry_points |\n";
+   t += "| profit_gross_usd | rekeningvaluta | winst of verlies zonder kosten |\n";
+   t += "| commission_usd | rekeningvaluta | commissie en kosten (negatief = kosten) |\n";
+   t += "| swap_usd | rekeningvaluta | swap (rente) over de nachten dat de positie openstond |\n";
+   t += "| profit_net_usd | rekeningvaluta | profit_gross_usd + commission_usd + swap_usd |\n";
+   t += "| balance_after_usd | rekeningvaluta | saldo direct na het sluiten van de trade |\n\n";
+   t += "**Eenheid punt:** de kleinste prijsstap van het symbool (_Point). Bij XAUUSD met twee decimalen is 1 punt 0,01 prijseenheid, dus 30,00 prijsverschil is 3000 punten.\n\n";
+   t += "**Rekenvoorbeeld MFE en MAE.** Een buy op 2000,00. Tijdens de trade komt de bid op zijn hoogst op 2030,00 en op zijn laagst op 1990,00; de trade sluit op 2010,00. ";
+   t += "Dan is mfe_points = 3000 (30,00 / 0,01) en mae_points = 1000 (10,00 / 0,01). Was de ATR(14) bij entry 20,00 (2000 punten), ";
+   t += "dan is mfe_atr = 1,5 en mae_atr = 0,5. De trade sloot dus 1000 punten in winst, terwijl er op het hoogtepunt 3000 punten winst te halen was. ";
+   t += "Een trade die direct ongunstig begint, heeft dus een kleine MFE en een grote MAE. ";
+   t += "Werd de hoogste bid van 2030,00 bijvoorbeeld 12 bars na de entry-bar bereikt, dan is bars_to_mfe = 12; met bars_to_mae kun je zien of het verlies vroeg of laat in de trade viel.\n\n";
+   t += "Als de bot werd gestart terwijl er al een positie openstond (herstart), zijn signal_bar_time_server, signal_price, slippage, spread, ATR, MFE, MAE, bars_to_mfe en bars_to_mae leeg omdat de bot die niet kan kennen.\n\n";
+   t += "## daily.csv\n\n";
+   t += "Een regel per handelsdag (dag waarop er koersen binnenkwamen), met de stand op de laatste tick van die dag. ";
+   t += "De laatste regel van een run is de eindstand op het moment dat de EA stopt (in de tester na het sluiten van een openstaande positie), en kan dus van een onvolledige dag zijn.\n\n";
+   t += "| Kolom | Eenheid | Betekenis |\n|---|---|---|\n";
+   t += "| run_id | | koppeling met runs.csv |\n";
+   t += "| date | datum | handelsdag in servertijd (YYYY-MM-DD) |\n";
+   t += "| balance_usd | rekeningvaluta | saldo (zonder open winst of verlies) |\n";
+   t += "| equity_usd | rekeningvaluta | saldo plus open winst of verlies |\n";
+   t += "| open_positions | aantal | open posities van deze bot |\n";
+   return t;
   }
 //+------------------------------------------------------------------+

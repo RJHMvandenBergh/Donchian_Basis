@@ -18,5 +18,20 @@ Eenvoudige Donchian-breakout-EA, long en/of short.
 | Handel | Lots | 0.10 |
 | Handel | MagicNumber | 260002 |
 
+## Logging (vanaf versie 1.20)
+Met `EnableLog = true` schrijft de EA CSV-logbestanden naar `Terminal\Common\Files` (runs, trades en dagstanden, plus een README met uitleg per kolom). Standaard staat logging uit en gedraagt de EA zich exact als zonder logging.
+
+| Groep | Parameter | Standaard |
+|---|---|---|
+| Logging | EnableLog | false |
+| Logging | LogPrefix | DonchianLog |
+
+In de Strategy Tester zijn de UTC-kolommen leeg, omdat de tester geen tijdzone kent.
+
+## Versies
+- **1.21**: logboek uitgebreid met `log_format_version`, `digits`, `point_size`, `contract_size`, `tick_value`, `initial_balance_usd`, `leverage`, `signal_bar_time_server`, `bars_to_mfe` en `bars_to_mae`.
+- **1.20**: logfunctie toegevoegd (`EnableLog`, `LogPrefix`).
+- **1.10**: parametergroepen, `TradeLong` en `TradeShort`.
+
 ## Installeren
 Zet `Donchian_Basis.mq5` in `MQL5\Experts` en compileer in MetaEditor.
