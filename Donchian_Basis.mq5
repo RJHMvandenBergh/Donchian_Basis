@@ -1,8 +1,8 @@
 //+------------------------------------------------------------------+
 //| Donchian_Basis.mq5 - standaard Donchian-breakout, long en/of short|
-//| Geen stoploss, take profit, filters of trailing.                 |
+//| Vaste stoploss op het exit-kanaal. Geen TP, filters of trailing. |
 //+------------------------------------------------------------------+
-#property version "1.21"
+#property version "1.22"
 #include <Trade\Trade.mqh>
 
 input group "Donchian"
@@ -28,7 +28,7 @@ bool     pendExit  = false;
 //| LOGGING (alleen actief met EnableLog = true)                     |
 //| Dit blok leest alleen; het verandert nooit de handelslogica.     |
 //+------------------------------------------------------------------+
-#define EA_VERSION "1.21"
+#define EA_VERSION "1.22"
 #define LOG_FORMAT_VERSION "2"
 
 struct TrackedPos
@@ -436,6 +436,20 @@ bool CloseBelow(int length)
   }
 
 //+------------------------------------------------------------------+
+//| Stoploss bij het openen: het exit-kanaal van de vorige           |
+//| ExitLength afgesloten bars (shift 1 en verder). 0 = geen data.   |
+//+------------------------------------------------------------------+
+double StopLevel(const bool isLong)
+  {
+   int i = isLong ? iLowest(_Symbol, _Period, MODE_LOW, ExitLength, 1)
+                  : iHighest(_Symbol, _Period, MODE_HIGH, ExitLength, 1);
+   if(i < 0)
+      return 0;
+   double level = isLong ? iLow(_Symbol, _Period, i) : iHigh(_Symbol, _Period, i);
+   return NormalizeDouble(level, _Digits);
+  }
+
+//+------------------------------------------------------------------+
 //| Beoordeelt de laatst afgesloten bar (shift 1).                   |
 //| Een open positie wordt altijd beheerd, ook als die richting uit  |
 //| staat.                                                           |
@@ -496,7 +510,10 @@ void OnTick()
         {
          if(EnableLog)
             g_expected = SymbolInfoDouble(_Symbol, pendEntry > 0 ? SYMBOL_ASK : SYMBOL_BID);
-         bool sent = (pendEntry > 0) ? trade.Buy(Lots, _Symbol) : trade.Sell(Lots, _Symbol);
+         double sl = StopLevel(pendEntry > 0);
+         if(sl <= 0)
+            return;           // nooit openen zonder stoploss
+         bool sent = (pendEntry > 0) ? trade.Buy(Lots, _Symbol, 0, sl) : trade.Sell(Lots, _Symbol, 0, sl);
          if(sent && trade.ResultRetcode() == TRADE_RETCODE_DONE)
             pendEntry = 0;
         }
@@ -572,7 +589,7 @@ string ReadmeText()
    t += "<naam>_oud_<getal>.csv en begint er een nieuw bestand.\n\n";
    t += "## Wat doet de bot?\n\n";
    t += "Donchian-breakout op de gekozen grafiek en timeframe. Alles wordt beoordeeld op **afgesloten bars**; de lopende bar telt nooit mee. ";
-   t += "Uitgevoerd wordt op de open van de volgende bar. Er is maximaal een positie tegelijk. Er is geen stoploss, take profit of trailing.\n\n";
+   t += "Uitgevoerd wordt op de open van de volgende bar. Er is maximaal een positie tegelijk. Bij het openen wordt een vaste stoploss gezet op het exit-kanaal (long: laagste low, short: hoogste high van de vorige ExitLength bars). Er is geen take profit of trailing.\n\n";
    t += "- **Long instappen** (alleen als TradeLong = true): de bar sluit boven de hoogste high van de vorige EntryLength bars.\n";
    t += "- **Long sluiten**: de bar sluit onder de laagste low van de vorige ExitLength bars.\n";
    t += "- **Short instappen** (alleen als TradeShort = true): de bar sluit onder de laagste low van de vorige EntryLength bars.\n";
