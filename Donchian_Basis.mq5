@@ -1,14 +1,27 @@
 //+------------------------------------------------------------------+
 //| Donchian_Basis.mq5 - standaard Donchian-breakout, long en/of short|
-//| Vaste stoploss op het exit-kanaal. Geen TP, filters of trailing. |
+//| Vaste stoploss op het exit-kanaal. Optioneel chandelier stop.    |
 //+------------------------------------------------------------------+
-#property version "1.30"
+#property version "1.40"
 #include <Trade\Trade.mqh>
 
 input group "Donchian"
 input int    EntryLength = 20;      // EntryLength: uitbraak van de vorige N bars
 input int    ExitLength  = 10;      // ExitLength: exit op de vorige N bars
 input bool   CheckOnTickLevel = true; // CheckOnTickLevel: elke tick (false = op bar-slot)
+
+enum ENUM_CH_MODE
+  {
+   CH_FIXED = 0,   // Vaste ATR-factor
+   CH_AUTO  = 1    // Auto: start op de Donchian-exit
+  };
+
+input group "Chandelier stop"
+input bool         UseChandelier    = false;    // UseChandelier
+input int          ChandelierPeriod = 14;       // ChandelierPeriod: ATR-periode
+input ENUM_CH_MODE ChandelierMode   = CH_AUTO;  // ChandelierMode
+input double       ChandelierFactor = 3.0;      // ChandelierFactor: ATR-factor (niet bij auto)
+input double       ChandelierMinStep = 0.10;    // ChandelierMinStep: SL pas wijzigen vanaf x ATR (0 = altijd)
 
 input group "Handel"
 input bool   TradeLong   = true;    // TradeLong
@@ -26,13 +39,20 @@ int      pendEntry = 0;      // +1 = long openen, -1 = short openen
 bool     pendExit  = false;
 datetime longEntryBar  = 0;  // tickmodus: max. een entry per richting per bar
 datetime shortEntryBar = 0;
+int      atrHandle    = INVALID_HANDLE;
+ulong    chId         = 0;      // positie waarvoor chFactor en chExtreme gelden
+double   chFactor     = 0;
+double   chExtreme    = 0;      // long: hoogste bid, short: laagste ask sinds entry
+double   chStop       = 0;      // strakste niveau tot nu toe, ook als het nog niet bij de broker staat
+bool     chMoved      = false;  // de SL is door de chandelier verplaatst
+bool     chClose      = false;  // de EA sluit vanwege de chandelier
 
 //+------------------------------------------------------------------+
 //| LOGGING (alleen actief met EnableLog = true)                     |
 //| Dit blok leest alleen; het verandert nooit de handelslogica.     |
 //+------------------------------------------------------------------+
-#define EA_VERSION "1.30"
-#define LOG_FORMAT_VERSION "3"
+#define EA_VERSION "1.40"
+#define LOG_FORMAT_VERSION "4"
 
 struct TrackedPos
   {
@@ -62,7 +82,7 @@ string RunsHeader()
   {
    return "run_id,start_time_server,start_time_utc,server_gmt_offset_hours,ea_name,ea_version,log_format_version,mode,"
           "broker,server,account_currency,initial_balance_usd,leverage,symbol,timeframe,digits,point_size,"
-          "contract_size,tick_value,EntryLength,ExitLength,CheckOnTickLevel,TradeLong,TradeShort,Lots,MagicNumber,"
+          "contract_size,tick_value,EntryLength,ExitLength,CheckOnTickLevel,UseChandelier,ChandelierPeriod,ChandelierMode,ChandelierFactor,ChandelierMinStep,TradeLong,TradeShort,Lots,MagicNumber,"
           "EnableLog,LogPrefix,test_from,test_to";
   }
 
@@ -192,8 +212,10 @@ void WriteRun(const bool tester)
                            StringSubstr(EnumToString((ENUM_TIMEFRAMES)_Period), 7), _Digits, Num(_Point, _Digits),
                            Num(SymbolInfoDouble(_Symbol, SYMBOL_TRADE_CONTRACT_SIZE), 2),
                            Num(SymbolInfoDouble(_Symbol, SYMBOL_TRADE_TICK_VALUE), 5));
-   f += StringFormat("%d,%d,%s,%s,%s,%s,%I64d,%s,%s,", EntryLength, ExitLength, Bool(CheckOnTickLevel),
-                     Bool(TradeLong), Bool(TradeShort), Num(Lots, 2), MagicNumber, Bool(EnableLog), Q(LogPrefix));
+   f += StringFormat("%d,%d,%s,%s,%d,%s,%s,", EntryLength, ExitLength, Bool(CheckOnTickLevel), Bool(UseChandelier),
+                     ChandelierPeriod, ChandelierMode == CH_AUTO ? "auto" : "fixed", Num(ChandelierFactor, 2));
+   f += Num(ChandelierMinStep, 2) + ",";
+   f += StringFormat("%s,%s,%s,%I64d,%s,%s,", Bool(TradeLong), Bool(TradeShort), Num(Lots, 2), MagicNumber, Bool(EnableLog), Q(LogPrefix));
    f += tester ? StringFormat("%s,%s", Ts(g_startServer), Ts(TimeCurrent())) : ",";
    AppendText(FRuns(), f + "\n");
   }
@@ -318,7 +340,7 @@ string ReasonText(const long r)
   {
    switch((int)r)
      {
-      case DEAL_REASON_SL:     return "stop_loss";
+      case DEAL_REASON_SL:     return chMoved ? "chandelier_stop" : "stop_loss";
       case DEAL_REASON_TP:     return "take_profit";
       case DEAL_REASON_SO:     return "stop_out";
       case DEAL_REASON_CLIENT:
@@ -329,7 +351,7 @@ string ReasonText(const long r)
       case DEAL_REASON_WEB:    return "manual";
       case DEAL_REASON_EXPERT:
          if(g_eaClosing)
-            return "channel_exit";
+            return chClose ? "chandelier_stop" : "channel_exit";
          return MQLInfoInteger(MQL_TESTER) ? "end_of_test" : "other_expert";
      }
    return "other";
@@ -402,6 +424,17 @@ int OnInit()
    lastBar   = 0;
    pendEntry = 0;
    pendExit  = false;
+   chId      = 0;
+   chMoved   = false;
+   chClose   = false;
+   if(UseChandelier)
+     {
+      if(ChandelierPeriod < 1 || ChandelierFactor <= 0 || ChandelierMinStep < 0)
+         return INIT_PARAMETERS_INCORRECT;
+      atrHandle = iATR(_Symbol, _Period, ChandelierPeriod);
+      if(atrHandle == INVALID_HANDLE)
+         return INIT_FAILED;
+     }
    if(EnableLog)
       LogInit();
    return INIT_SUCCEEDED;
@@ -458,6 +491,95 @@ double Channel(const bool upper, const int length)
 double StopLevel(const bool isLong)
   {
    return NormalizeDouble(Channel(!isLong, ExitLength), _Digits);
+  }
+
+//+------------------------------------------------------------------+
+//| Chandelier stop: elke tick. Afstand = factor x ATR (afgesloten   |
+//| bars) vanaf de beste koers sinds entry. De SL wordt alleen       |
+//| aangescherpt, nooit verruimd.                                    |
+//+------------------------------------------------------------------+
+void ManageChandelier(const datetime bar)
+  {
+   ulong ticket = OwnPosition();
+   if(ticket == 0)
+      return;
+   double atr[1];
+   MqlTick tk;
+   if(CopyBuffer(atrHandle, 0, 1, 1, atr) != 1 || atr[0] <= 0 || !SymbolInfoTick(_Symbol, tk))
+      return;
+   bool   isLong = PositionGetInteger(POSITION_TYPE) == POSITION_TYPE_BUY;
+   ulong  id     = (ulong)PositionGetInteger(POSITION_IDENTIFIER);
+   double open   = PositionGetDouble(POSITION_PRICE_OPEN);
+   double sl     = PositionGetDouble(POSITION_SL);
+   double price  = isLong ? tk.bid : tk.ask;
+
+   if(id != chId)
+     {
+      chId      = id;
+      chExtreme = open;
+      chStop    = sl;
+      // na een herstart: beste koers uit de bars na de entry-bar
+      int since = iBarShift(_Symbol, _Period, (datetime)PositionGetInteger(POSITION_TIME), false);
+      if(since > 0)
+        {
+         int i = isLong ? iHighest(_Symbol, _Period, MODE_HIGH, since, 0)
+                        : iLowest(_Symbol, _Period, MODE_LOW, since, 0);
+         if(i >= 0)
+            chExtreme = isLong ? MathMax(open, iHigh(_Symbol, _Period, i)) : MathMin(open, iLow(_Symbol, _Period, i));
+        }
+      // de auto-factor wordt bewaard, zodat hij een herstart overleeft
+      string key = "DC_ch_" + IntegerToString((long)id);
+      chFactor = ChandelierFactor;
+      if(ChandelierMode == CH_AUTO)
+        {
+         if(GlobalVariableCheck(key))
+            chFactor = GlobalVariableGet(key);
+         else
+            if(sl > 0 && (isLong ? open - sl : sl - open) > 0)
+              {
+               chFactor = MathAbs(open - sl) / atr[0];
+               GlobalVariableSet(key, chFactor);
+              }
+        }
+     }
+   chExtreme = isLong ? MathMax(chExtreme, price) : MathMin(chExtreme, price);
+
+   double step  = SymbolInfoDouble(_Symbol, SYMBOL_TRADE_TICK_SIZE);
+   double level = isLong ? chExtreme - chFactor * atr[0] : chExtreme + chFactor * atr[0];
+   if(step > 0)
+      level = MathRound(level / step) * step;
+   level = NormalizeDouble(level, _Digits);
+   if(chStop > 0)
+      level = isLong ? MathMax(level, chStop) : MathMin(level, chStop);
+   chStop = level;
+   if(sl > 0 && (isLong ? level <= sl + step / 2 : level >= sl - step / 2))
+      return;                 // niet strakker dan de huidige SL
+
+   if(isLong ? price <= level : price >= level)
+     {
+      // de koers is al voorbij de stop: direct sluiten
+      pendExit = true;
+      chClose  = true;
+      BlockEntry(isLong, bar);
+      return;
+     }
+   double minDist = SymbolInfoInteger(_Symbol, SYMBOL_TRADE_STOPS_LEVEL) * _Point;
+   if(MathAbs(price - level) <= minDist)
+      return;                 // te dicht op de koers voor de broker
+   // kleine verbeteringen niet naar de broker sturen; de EA bewaakt het exacte niveau hierboven zelf
+   if(sl > 0 && MathAbs(level - sl) < ChandelierMinStep * atr[0])
+      return;
+   if(trade.PositionModify(ticket, level, PositionGetDouble(POSITION_TP)) && trade.ResultRetcode() == TRADE_RETCODE_DONE)
+      chMoved = true;
+  }
+
+// Na een chandelier-exit geen nieuwe entry in dezelfde richting in dezelfde bar.
+void BlockEntry(const bool isLong, const datetime bar)
+  {
+   if(isLong)
+      longEntryBar = bar;
+   else
+      shortEntryBar = bar;
   }
 
 //+------------------------------------------------------------------+
@@ -529,6 +651,8 @@ void OnTick()
       if(!CheckOnTickLevel)
          return;             // bar-modus: wachten op de volgende bar-open
      }
+   if(UseChandelier && !pendExit)
+      ManageChandelier(bar);
    if(CheckOnTickLevel)
       CheckTick(bar);        // exits worden ook direct na het starten bewaakt
    else
@@ -568,6 +692,8 @@ void OnTick()
             else
                shortEntryBar = bar;
             pendEntry = 0;
+            chMoved   = false;
+            chClose   = false;
            }
         }
      }
@@ -578,7 +704,13 @@ void OnTick()
 //+------------------------------------------------------------------+
 void OnTradeTransaction(const MqlTradeTransaction &t, const MqlTradeRequest &rq, const MqlTradeResult &rs)
   {
-   if(!EnableLog || t.type != TRADE_TRANSACTION_DEAL_ADD || !HistoryDealSelect(t.deal))
+   if(t.type != TRADE_TRANSACTION_DEAL_ADD || !HistoryDealSelect(t.deal))
+      return;
+   // uitgestopt terwijl de chandelier actief is: niet in dezelfde bar weer instappen
+   if(UseChandelier && HistoryDealGetInteger(t.deal, DEAL_REASON) == DEAL_REASON_SL &&
+      HistoryDealGetString(t.deal, DEAL_SYMBOL) == _Symbol && HistoryDealGetInteger(t.deal, DEAL_MAGIC) == MagicNumber)
+      BlockEntry(HistoryDealGetInteger(t.deal, DEAL_TYPE) == DEAL_TYPE_SELL, iTime(_Symbol, _Period, 0));
+   if(!EnableLog)
       return;
    long   e   = HistoryDealGetInteger(t.deal, DEAL_ENTRY);
    ulong  pid = (ulong)HistoryDealGetInteger(t.deal, DEAL_POSITION_ID);
@@ -644,7 +776,7 @@ string ReadmeText()
    t += "Donchian-breakout op de gekozen grafiek en timeframe. De kanalen bestaan altijd uit **afgesloten bars**. ";
    t += "Met CheckOnTickLevel = true wordt op elke tick de bid met de kanalen vergeleken en direct gehandeld, met maximaal een entry per richting per bar. ";
    t += "Met CheckOnTickLevel = false telt alleen de slotkoers van een bar en wordt uitgevoerd op de open van de volgende bar. ";
-   t += "Er is maximaal een positie tegelijk. Bij het openen wordt een vaste stoploss gezet op het exit-kanaal (long: laagste low, short: hoogste high van de vorige ExitLength bars). Er is geen take profit of trailing.\n\n";
+   t += "Er is maximaal een positie tegelijk. Bij het openen wordt een vaste stoploss gezet op het exit-kanaal (long: laagste low, short: hoogste high van de vorige ExitLength bars). Er is geen take profit. Met UseChandelier = true trailt de stoploss op tickbasis als chandelier stop: factor x ATR(ChandelierPeriod) vanaf de beste koers sinds entry, alleen aanscherpend. Bij ChandelierMode = auto wordt de factor per trade zo gekozen dat de stop op de Donchian-exit start. De SL bij de broker wordt pas gewijzigd bij een verbetering van minstens ChandelierMinStep x ATR; de EA sluit zelf als de koers het exacte niveau raakt.\n\n";
    t += "- **Long instappen** (alleen als TradeLong = true): de koers (of de slotkoers) komt boven de hoogste high van de vorige EntryLength bars.\n";
    t += "- **Long sluiten**: de koers (of de slotkoers) komt onder de laagste low van de vorige ExitLength bars.\n";
    t += "- **Short instappen** (alleen als TradeShort = true): de koers (of de slotkoers) komt onder de laagste low van de vorige EntryLength bars.\n";
@@ -670,7 +802,7 @@ string ReadmeText()
    t += "## runs.csv\n\n";
    t += "| Kolom | Betekenis |\n|---|---|\n";
    t += "| run_id | uniek nummer: starttijd (servertijd) + magic number, in de tester + een willekeurig getal |\n";
-   t += "| log_format_version | versie van de kolomindeling van deze logbestanden (nu 3). Verandert als er kolommen bijkomen of wijzigen, zodat je oude en nieuwe logs kunt onderscheiden |\n";
+   t += "| log_format_version | versie van de kolomindeling van deze logbestanden (nu 4). Verandert als er kolommen bijkomen of wijzigen, zodat je oude en nieuwe logs kunt onderscheiden |\n";
    t += "| start_time_server / start_time_utc | tijdstip van de start (in de tester: begin van de test) |\n";
    t += "| server_gmt_offset_hours | verschil servertijd min UTC in uren bij de start, bijvoorbeeld 2.0 of 3.0 |\n";
    t += "| ea_name / ea_version | naam en versie van de EA |\n";
@@ -683,7 +815,7 @@ string ReadmeText()
    t += "| point_size | grootte van een punt in prijseenheden, bijvoorbeeld 0.01. Alle kolommen met _points zijn in deze eenheid |\n";
    t += "| contract_size | contractgrootte: eenheden van het instrument per 1,00 lot (bij goud 100 ounce) |\n";
    t += "| tick_value | winst of verlies in rekeningvaluta per 1,00 lot bij een koersverandering van een tick (tick_size, meestal gelijk aan point_size) |\n";
-   t += "| EntryLength, ExitLength, CheckOnTickLevel, TradeLong, TradeShort, Lots, MagicNumber, EnableLog, LogPrefix | de invoerparameters van de EA, een kolom per parameter met de parameternaam als kolomnaam |\n";
+   t += "| EntryLength, ExitLength, CheckOnTickLevel, UseChandelier, ChandelierPeriod, ChandelierMode, ChandelierFactor, ChandelierMinStep, TradeLong, TradeShort, Lots, MagicNumber, EnableLog, LogPrefix | de invoerparameters van de EA, een kolom per parameter met de parameternaam als kolomnaam |\n";
    t += "| test_from / test_to | alleen in de tester: begin en eind van de test in servertijd. De regel wordt in de tester pas aan het einde van de test geschreven, omdat dan pas bekend is waar de test eindigt |\n\n";
    t += "## trades.csv\n\n";
    t += "Een regel per trade, geschreven zodra de positie volledig gesloten is (ook bij handmatig sluiten in MT5). ";
@@ -701,7 +833,7 @@ string ReadmeText()
    t += "| entry_price | prijs | werkelijke instapprijs |\n";
    t += "| slippage_points | punten | instapprijs min de koers op het moment van versturen. Positief = slechter dan verwacht, negatief = beter |\n";
    t += "| exit_price | prijs | werkelijke sluitprijs |\n";
-   t += "| exit_reason | tekst | channel_exit (de bot sloot op het exit-kanaal), stop_loss, take_profit, stop_out, manual (handmatig), end_of_test (positie gesloten bij het einde van de test), other_expert of other |\n";
+   t += "| exit_reason | tekst | channel_exit (de bot sloot op het exit-kanaal), stop_loss, chandelier_stop (uitgestopt door de chandelier), take_profit, stop_out, manual (handmatig), end_of_test (positie gesloten bij het einde van de test), other_expert of other |\n";
    t += "| spread_at_entry_points | punten | ask min bid bij het instappen |\n";
    t += "| atr14_at_entry_points | punten | ATR(14) over de laatste afgesloten bars bij het signaal, alleen ter informatie; de bot gebruikt hem niet |\n";
    t += "| mfe_points | punten | Maximum Favorable Excursion: grootste winst op papier tijdens de trade, vanaf de instapprijs, als positief getal. Bijgehouden per tick: bij buy de bid, bij sell de ask |\n";

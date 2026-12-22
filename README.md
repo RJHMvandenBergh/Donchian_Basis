@@ -9,8 +9,9 @@ Eenvoudige Donchian-breakout-EA, long en/of short. Een basisbot voor nulmetingen
 - `CheckOnTickLevel = true` (standaard): entry en exit worden op elke tick gecontroleerd op de bid, ook binnen de bar. Maximaal één entry per richting per bar.
 - `CheckOnTickLevel = false`: beoordeling op de slotkoers, uitvoering op de open van de volgende bar.
 - In de regels hierboven betekent "slot" bij tickcontrole: de actuele koers.
-- **Stoploss** bij het openen op het exit-kanaal: long op de laagste low, short op de hoogste high van de vorige `ExitLength` bars. De stoploss schuift niet mee; de exit op het kanaal blijft daarnaast gelden.
-- Geen take profit, filters of trailing. Test eerst op een demorekening.
+- **Stoploss** bij het openen op het exit-kanaal: long op de laagste low, short op de hoogste high van de vorige `ExitLength` bars. Zonder chandelier schuift de stoploss niet mee; de exit op het kanaal blijft daarnaast gelden.
+- Optioneel (`UseChandelier`, standaard uit): chandelier stop die op tickbasis trailt op `factor × ATR` vanaf de beste koers sinds entry. Hij scherpt de stoploss alleen aan. Met `ChandelierMode = auto` start hij op de Donchian-exit; de ATR-afstand volgt daaruit per trade. Na een chandelier-exit geen nieuwe entry in dezelfde richting in dezelfde bar. De SL bij de broker wordt pas gewijzigd vanaf `ChandelierMinStep × ATR` verbetering (0 = altijd); de EA bewaakt zelf het exacte niveau, dus bij uitval van de terminal loopt de SL bij de broker maximaal die stap achter.
+- Geen take profit of filters. Test eerst op een demorekening.
 
 ## Parameters
 | Groep | Parameter | Standaard |
@@ -18,6 +19,11 @@ Eenvoudige Donchian-breakout-EA, long en/of short. Een basisbot voor nulmetingen
 | Donchian | EntryLength | 20 |
 | Donchian | ExitLength | 10 |
 | Donchian | CheckOnTickLevel | true |
+| Chandelier | UseChandelier | false |
+| Chandelier | ChandelierPeriod | 14 |
+| Chandelier | ChandelierMode | auto (of vaste factor) |
+| Chandelier | ChandelierFactor | 3.0 |
+| Chandelier | ChandelierMinStep | 0.10 |
 | Handel | TradeLong | true |
 | Handel | TradeShort | false |
 | Handel | Lots | 0.10 |
@@ -34,6 +40,7 @@ Met `EnableLog = true` schrijft de EA CSV-logbestanden naar `Terminal\Common\Fil
 In de Strategy Tester zijn de UTC-kolommen leeg, omdat de tester geen tijdzone kent.
 
 ## Versies
+- **1.40**: optionele chandelier stop (tickbasis, vaste factor of auto); logformaat 4.
 - **1.30**: parameter `CheckOnTickLevel` (standaard aan); logformaat 3.
 - **1.22**: vaste stoploss op het exit-kanaal bij het openen van de trade.
 - **1.21**: logboek uitgebreid met `log_format_version`, `digits`, `point_size`, `contract_size`, `tick_value`, `initial_balance_usd`, `leverage`, `signal_bar_time_server`, `bars_to_mfe` en `bars_to_mae`.
