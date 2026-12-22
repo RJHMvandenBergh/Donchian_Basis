@@ -2,12 +2,13 @@
 //| Donchian_Basis.mq5 - standaard Donchian-breakout, long en/of short|
 //| Vaste stoploss op het exit-kanaal. Geen TP, filters of trailing. |
 //+------------------------------------------------------------------+
-#property version "1.22"
+#property version "1.30"
 #include <Trade\Trade.mqh>
 
 input group "Donchian"
 input int    EntryLength = 20;      // EntryLength: uitbraak van de vorige N bars
 input int    ExitLength  = 10;      // ExitLength: exit op de vorige N bars
+input bool   CheckOnTickLevel = true; // CheckOnTickLevel: elke tick (false = op bar-slot)
 
 input group "Handel"
 input bool   TradeLong   = true;    // TradeLong
@@ -23,13 +24,15 @@ CTrade   trade;
 datetime lastBar   = 0;
 int      pendEntry = 0;      // +1 = long openen, -1 = short openen
 bool     pendExit  = false;
+datetime longEntryBar  = 0;  // tickmodus: max. een entry per richting per bar
+datetime shortEntryBar = 0;
 
 //+------------------------------------------------------------------+
 //| LOGGING (alleen actief met EnableLog = true)                     |
 //| Dit blok leest alleen; het verandert nooit de handelslogica.     |
 //+------------------------------------------------------------------+
-#define EA_VERSION "1.22"
-#define LOG_FORMAT_VERSION "2"
+#define EA_VERSION "1.30"
+#define LOG_FORMAT_VERSION "3"
 
 struct TrackedPos
   {
@@ -59,7 +62,7 @@ string RunsHeader()
   {
    return "run_id,start_time_server,start_time_utc,server_gmt_offset_hours,ea_name,ea_version,log_format_version,mode,"
           "broker,server,account_currency,initial_balance_usd,leverage,symbol,timeframe,digits,point_size,"
-          "contract_size,tick_value,EntryLength,ExitLength,TradeLong,TradeShort,Lots,MagicNumber,"
+          "contract_size,tick_value,EntryLength,ExitLength,CheckOnTickLevel,TradeLong,TradeShort,Lots,MagicNumber,"
           "EnableLog,LogPrefix,test_from,test_to";
   }
 
@@ -189,8 +192,8 @@ void WriteRun(const bool tester)
                            StringSubstr(EnumToString((ENUM_TIMEFRAMES)_Period), 7), _Digits, Num(_Point, _Digits),
                            Num(SymbolInfoDouble(_Symbol, SYMBOL_TRADE_CONTRACT_SIZE), 2),
                            Num(SymbolInfoDouble(_Symbol, SYMBOL_TRADE_TICK_VALUE), 5));
-   f += StringFormat("%d,%d,%s,%s,%s,%I64d,%s,%s,", EntryLength, ExitLength, Bool(TradeLong), Bool(TradeShort),
-                     Num(Lots, 2), MagicNumber, Bool(EnableLog), Q(LogPrefix));
+   f += StringFormat("%d,%d,%s,%s,%s,%s,%I64d,%s,%s,", EntryLength, ExitLength, Bool(CheckOnTickLevel),
+                     Bool(TradeLong), Bool(TradeShort), Num(Lots, 2), MagicNumber, Bool(EnableLog), Q(LogPrefix));
    f += tester ? StringFormat("%s,%s", Ts(g_startServer), Ts(TimeCurrent())) : ",";
    AppendText(FRuns(), f + "\n");
   }
@@ -229,20 +232,21 @@ void LogInit()
   }
 
 //--- signaal ----------------------------------------------------------
-void CaptureSignal(const int dir)
+// sigShift = de bar die het signaal geeft: 1 = afgesloten bar, 0 = lopende bar (tickmodus)
+void CaptureSignal(const int dir, const int sigShift)
   {
    g_pendSignal    = 0;
    g_pendAtr       = 0;
-   g_pendSignalBar = iTime(_Symbol, _Period, 1);
+   g_pendSignalBar = iTime(_Symbol, _Period, sigShift);
    if(dir > 0)
      {
-      int i = iHighest(_Symbol, _Period, MODE_HIGH, EntryLength, 2);
+      int i = iHighest(_Symbol, _Period, MODE_HIGH, EntryLength, sigShift + 1);
       if(i >= 0)
          g_pendSignal = iHigh(_Symbol, _Period, i);
      }
    else
      {
-      int i = iLowest(_Symbol, _Period, MODE_LOW, EntryLength, 2);
+      int i = iLowest(_Symbol, _Period, MODE_LOW, EntryLength, sigShift + 1);
       if(i >= 0)
          g_pendSignal = iLow(_Symbol, _Period, i);
      }
@@ -436,17 +440,24 @@ bool CloseBelow(int length)
   }
 
 //+------------------------------------------------------------------+
-//| Stoploss bij het openen: het exit-kanaal van de vorige           |
-//| ExitLength afgesloten bars (shift 1 en verder). 0 = geen data.   |
+//| Kanaal van de vorige N afgesloten bars (shift 1 en verder).      |
+//| upper = hoogste high, anders laagste low. 0 = te weinig data.    |
 //+------------------------------------------------------------------+
-double StopLevel(const bool isLong)
+double Channel(const bool upper, const int length)
   {
-   int i = isLong ? iLowest(_Symbol, _Period, MODE_LOW, ExitLength, 1)
-                  : iHighest(_Symbol, _Period, MODE_HIGH, ExitLength, 1);
+   if(Bars(_Symbol, _Period) < length + 1)
+      return 0;
+   int i = upper ? iHighest(_Symbol, _Period, MODE_HIGH, length, 1)
+                 : iLowest(_Symbol, _Period, MODE_LOW, length, 1);
    if(i < 0)
       return 0;
-   double level = isLong ? iLow(_Symbol, _Period, i) : iHigh(_Symbol, _Period, i);
-   return NormalizeDouble(level, _Digits);
+   return upper ? iHigh(_Symbol, _Period, i) : iLow(_Symbol, _Period, i);
+  }
+
+// Stoploss bij het openen: het exit-kanaal op dat moment.
+double StopLevel(const bool isLong)
+  {
+   return NormalizeDouble(Channel(!isLong, ExitLength), _Digits);
   }
 
 //+------------------------------------------------------------------+
@@ -469,7 +480,37 @@ void CheckSignal()
       if(TradeShort && CloseBelow(EntryLength))
          pendEntry = -1;
    if(EnableLog && pendEntry != 0)
-      CaptureSignal(pendEntry);
+      CaptureSignal(pendEntry, 1);
+  }
+
+//+------------------------------------------------------------------+
+//| Tickmodus: vergelijkt op elke tick de bid (= de grafiekprijs)    |
+//| met de kanalen. Het signaal vervalt als de koers terugvalt.      |
+//+------------------------------------------------------------------+
+void CheckTick(const datetime bar)
+  {
+   pendEntry = 0;
+   double bid = SymbolInfoDouble(_Symbol, SYMBOL_BID);
+   if(bid <= 0)
+      return;
+   if(OwnPosition() > 0)
+     {
+      bool isLong = PositionGetInteger(POSITION_TYPE) == POSITION_TYPE_BUY;
+      double level = Channel(!isLong, ExitLength);
+      if(level > 0 && (isLong ? bid < level : bid > level))
+         pendExit = true;
+      if(!pendExit)
+         return;              // positie blijft staan, geen nieuwe entry
+     }
+   double upper = Channel(true, EntryLength);
+   double lower = Channel(false, EntryLength);
+   if(TradeLong && longEntryBar != bar && upper > 0 && bid > upper)
+      pendEntry = 1;
+   else
+      if(TradeShort && shortEntryBar != bar && lower > 0 && bid < lower)
+         pendEntry = -1;
+   if(EnableLog && pendEntry != 0)
+      CaptureSignal(pendEntry, 0);
   }
 
 //+------------------------------------------------------------------+
@@ -480,17 +521,23 @@ void OnTick()
    datetime bar = iTime(_Symbol, _Period, 0);
    if(bar == 0)
       return;
-   if(lastBar == 0)          // na het starten wachten op de volgende bar-open
+   if(lastBar == 0)          // na het starten geen entry meer in de lopende bar
      {
-      lastBar = bar;
-      return;
+      lastBar       = bar;
+      longEntryBar  = bar;
+      shortEntryBar = bar;
+      if(!CheckOnTickLevel)
+         return;             // bar-modus: wachten op de volgende bar-open
      }
-   if(bar != lastBar)
-     {
-      lastBar   = bar;
-      pendEntry = 0;         // een niet uitgevoerde entry vervalt na zijn bar
-      CheckSignal();
-     }
+   if(CheckOnTickLevel)
+      CheckTick(bar);        // exits worden ook direct na het starten bewaakt
+   else
+      if(bar != lastBar)
+        {
+         lastBar   = bar;
+         pendEntry = 0;      // een niet uitgevoerde entry vervalt na zijn bar
+         CheckSignal();
+        }
 
    // Geweigerde orders (bijv. markt gesloten) worden op volgende ticks herhaald.
    if(pendExit)
@@ -515,7 +562,13 @@ void OnTick()
             return;           // nooit openen zonder stoploss
          bool sent = (pendEntry > 0) ? trade.Buy(Lots, _Symbol, 0, sl) : trade.Sell(Lots, _Symbol, 0, sl);
          if(sent && trade.ResultRetcode() == TRADE_RETCODE_DONE)
+           {
+            if(pendEntry > 0)
+               longEntryBar = bar;
+            else
+               shortEntryBar = bar;
             pendEntry = 0;
+           }
         }
      }
   }
@@ -588,12 +641,14 @@ string ReadmeText()
    t += "Heeft een bestaand CSV-bestand een andere kopregel (bijvoorbeeld door een nieuwe EA-versie), dan wordt het hernoemd naar ";
    t += "<naam>_oud_<getal>.csv en begint er een nieuw bestand.\n\n";
    t += "## Wat doet de bot?\n\n";
-   t += "Donchian-breakout op de gekozen grafiek en timeframe. Alles wordt beoordeeld op **afgesloten bars**; de lopende bar telt nooit mee. ";
-   t += "Uitgevoerd wordt op de open van de volgende bar. Er is maximaal een positie tegelijk. Bij het openen wordt een vaste stoploss gezet op het exit-kanaal (long: laagste low, short: hoogste high van de vorige ExitLength bars). Er is geen take profit of trailing.\n\n";
-   t += "- **Long instappen** (alleen als TradeLong = true): de bar sluit boven de hoogste high van de vorige EntryLength bars.\n";
-   t += "- **Long sluiten**: de bar sluit onder de laagste low van de vorige ExitLength bars.\n";
-   t += "- **Short instappen** (alleen als TradeShort = true): de bar sluit onder de laagste low van de vorige EntryLength bars.\n";
-   t += "- **Short sluiten**: de bar sluit boven de hoogste high van de vorige ExitLength bars.\n\n";
+   t += "Donchian-breakout op de gekozen grafiek en timeframe. De kanalen bestaan altijd uit **afgesloten bars**. ";
+   t += "Met CheckOnTickLevel = true wordt op elke tick de bid met de kanalen vergeleken en direct gehandeld, met maximaal een entry per richting per bar. ";
+   t += "Met CheckOnTickLevel = false telt alleen de slotkoers van een bar en wordt uitgevoerd op de open van de volgende bar. ";
+   t += "Er is maximaal een positie tegelijk. Bij het openen wordt een vaste stoploss gezet op het exit-kanaal (long: laagste low, short: hoogste high van de vorige ExitLength bars). Er is geen take profit of trailing.\n\n";
+   t += "- **Long instappen** (alleen als TradeLong = true): de koers (of de slotkoers) komt boven de hoogste high van de vorige EntryLength bars.\n";
+   t += "- **Long sluiten**: de koers (of de slotkoers) komt onder de laagste low van de vorige ExitLength bars.\n";
+   t += "- **Short instappen** (alleen als TradeShort = true): de koers (of de slotkoers) komt onder de laagste low van de vorige EntryLength bars.\n";
+   t += "- **Short sluiten**: de koers (of de slotkoers) komt boven de hoogste high van de vorige ExitLength bars.\n\n";
    t += "## Bestanden en koppeling\n\n";
    t += "| Bestand | Inhoud |\n|---|---|\n";
    t += "| " + p + "_runs.csv | een regel per start van de bot (instellingen en omgeving) |\n";
@@ -615,7 +670,7 @@ string ReadmeText()
    t += "## runs.csv\n\n";
    t += "| Kolom | Betekenis |\n|---|---|\n";
    t += "| run_id | uniek nummer: starttijd (servertijd) + magic number, in de tester + een willekeurig getal |\n";
-   t += "| log_format_version | versie van de kolomindeling van deze logbestanden (nu 2). Verandert als er kolommen bijkomen of wijzigen, zodat je oude en nieuwe logs kunt onderscheiden |\n";
+   t += "| log_format_version | versie van de kolomindeling van deze logbestanden (nu 3). Verandert als er kolommen bijkomen of wijzigen, zodat je oude en nieuwe logs kunt onderscheiden |\n";
    t += "| start_time_server / start_time_utc | tijdstip van de start (in de tester: begin van de test) |\n";
    t += "| server_gmt_offset_hours | verschil servertijd min UTC in uren bij de start, bijvoorbeeld 2.0 of 3.0 |\n";
    t += "| ea_name / ea_version | naam en versie van de EA |\n";
@@ -628,7 +683,7 @@ string ReadmeText()
    t += "| point_size | grootte van een punt in prijseenheden, bijvoorbeeld 0.01. Alle kolommen met _points zijn in deze eenheid |\n";
    t += "| contract_size | contractgrootte: eenheden van het instrument per 1,00 lot (bij goud 100 ounce) |\n";
    t += "| tick_value | winst of verlies in rekeningvaluta per 1,00 lot bij een koersverandering van een tick (tick_size, meestal gelijk aan point_size) |\n";
-   t += "| EntryLength, ExitLength, TradeLong, TradeShort, Lots, MagicNumber, EnableLog, LogPrefix | de invoerparameters van de EA, een kolom per parameter met de parameternaam als kolomnaam |\n";
+   t += "| EntryLength, ExitLength, CheckOnTickLevel, TradeLong, TradeShort, Lots, MagicNumber, EnableLog, LogPrefix | de invoerparameters van de EA, een kolom per parameter met de parameternaam als kolomnaam |\n";
    t += "| test_from / test_to | alleen in de tester: begin en eind van de test in servertijd. De regel wordt in de tester pas aan het einde van de test geschreven, omdat dan pas bekend is waar de test eindigt |\n\n";
    t += "## trades.csv\n\n";
    t += "Een regel per trade, geschreven zodra de positie volledig gesloten is (ook bij handmatig sluiten in MT5). ";
@@ -641,14 +696,14 @@ string ReadmeText()
    t += "| entry_time_server / entry_time_utc | tijd | moment van instappen |\n";
    t += "| exit_time_server / exit_time_utc | tijd | moment van sluiten |\n";
    t += "| duration_bars | bars | aantal bars tussen entry en exit op het gekozen timeframe |\n";
-   t += "| signal_bar_time_server | tijd | opentijd (servertijd) van de bar waarvan de slotkoers het signaal gaf. De trade start op de open van de bar daarna |\n";
+   t += "| signal_bar_time_server | tijd | opentijd (servertijd) van de signaalbar. Bij CheckOnTickLevel = true is dat de bar waarin de trade opent; anders de bar waarvan de slotkoers het signaal gaf |\n";
    t += "| signal_price | prijs | het kanaalniveau dat doorbroken werd (hoogste high van de vorige EntryLength bars bij buy, laagste low bij sell) |\n";
    t += "| entry_price | prijs | werkelijke instapprijs |\n";
    t += "| slippage_points | punten | instapprijs min de koers op het moment van versturen. Positief = slechter dan verwacht, negatief = beter |\n";
    t += "| exit_price | prijs | werkelijke sluitprijs |\n";
    t += "| exit_reason | tekst | channel_exit (de bot sloot op het exit-kanaal), stop_loss, take_profit, stop_out, manual (handmatig), end_of_test (positie gesloten bij het einde van de test), other_expert of other |\n";
    t += "| spread_at_entry_points | punten | ask min bid bij het instappen |\n";
-   t += "| atr14_at_entry_points | punten | ATR(14) op de signaalbar, alleen ter informatie; de bot gebruikt hem niet |\n";
+   t += "| atr14_at_entry_points | punten | ATR(14) over de laatste afgesloten bars bij het signaal, alleen ter informatie; de bot gebruikt hem niet |\n";
    t += "| mfe_points | punten | Maximum Favorable Excursion: grootste winst op papier tijdens de trade, vanaf de instapprijs, als positief getal. Bijgehouden per tick: bij buy de bid, bij sell de ask |\n";
    t += "| mae_points | punten | Maximum Adverse Excursion: grootste verlies op papier tijdens de trade, vanaf de instapprijs, als positief getal |\n";
    t += "| bars_to_mfe | bars | hoeveel bars na de entry-bar de MFE bereikt werd (0 = nog in de bar van de entry). Bij een gelijke stand telt de eerste keer |\n";
