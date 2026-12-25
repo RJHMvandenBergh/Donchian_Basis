@@ -20,7 +20,19 @@ Eenvoudige Donchian-breakout-EA, long en/of short. Een basisbot voor nulmetingen
 | Alleen chandelier | false | true |
 
   Beide uit is niet toegestaan. Zonder Donchian-exit start de SL bij `auto` nog op het Donchian-niveau (`ExitLength`), bij een vaste factor direct op `factor × ATR`.
-- Geen take profit of filters. Test eerst op een demorekening.
+- Geen take profit. Twee optionele instapfilters (standaard uit), zie hieronder. Test eerst op een demorekening.
+
+## Instapfilters
+| Filter | Instappen alleen als | Standaard |
+|---|---|---|
+| Choppiness (`UseCI`) | CI < `CI_Level` (meer trend dan zijwaarts) | uit; D1, periode 250, niveau 52 |
+| Efficiency Ratio (`UseER`) | ER > `ER_Norm` / wortel(`ER_Period`) (bij 250: 0.0505) | uit; D1, periode 250, norm 0.798 |
+
+- CI = 100 × log10(som van TR over n bars / (hoogste high − laagste low over n bars)) / log10(n), met TR = max(high − low, |high − vorige close|, |low − vorige close|).
+- ER = |close[1] − close[1+n]| / som van |close[i] − close[i+1]| voor i = 1 tot n.
+- Alleen gesloten bars van `CI_Timeframe` / `ER_Timeframe`, nooit de lopende bar.
+- Staan beide aan, dan moeten beide de instap toestaan. Ze gelden alleen voor nieuwe instappen: een open trade wordt er niet door gesloten.
+- Is er te weinig koersgeschiedenis voor een aangezet filter, dan volgt er geen instap.
 
 ## Positiegrootte (risicomanager)
 | RiskMode | Lotgrootte |
@@ -51,6 +63,14 @@ Eenvoudige Donchian-breakout-EA, long en/of short. Een basisbot voor nulmetingen
 | Positiegrootte | RiskPercent | 1.0 |
 | Positiegrootte - ATR | RiskAtrPeriod | 14 |
 | Positiegrootte - ATR | RiskAtrMultiple | 1.0 |
+| Filter Choppiness (CI) | UseCI | false |
+| Filter Choppiness (CI) | CI_Timeframe | D1 |
+| Filter Choppiness (CI) | CI_Period | 250 |
+| Filter Choppiness (CI) | CI_Level | 52 |
+| Filter Efficiency Ratio (ER) | UseER | false |
+| Filter Efficiency Ratio (ER) | ER_Timeframe | D1 |
+| Filter Efficiency Ratio (ER) | ER_Period | 250 |
+| Filter Efficiency Ratio (ER) | ER_Norm | 0.798 |
 | Handel | TradeLong | true |
 | Handel | TradeShort | false |
 | Handel | MagicNumber | 260002 |
@@ -66,6 +86,9 @@ Met `EnableLog = true` schrijft de EA CSV-logbestanden naar `Terminal\Common\Fil
 In de Strategy Tester zijn de UTC-kolommen leeg, omdat de tester geen tijdzone kent.
 
 ## Versies
+- **1.71**: filterinstellingen in `_runs.csv`; logformaat 8.
+- **1.70**: instapfilters Choppiness en Efficiency Ratio; `ci_at_entry` en `er_at_entry` in `_trades.csv`; logformaat 7.
+- **1.61**: kolommen in `_runs.csv` hersteld.
 - **1.60**: risicomanager met drie modi; logformaat 6.
 - **1.50**: `UseDonchianExit`, zodat alleen de chandelier als exit kan; logformaat 5. Herstelt `exit_reason` wanneer de EA op dezelfde tick sluit en de andere kant opent.
 - **1.40**: optionele chandelier stop (tickbasis, vaste factor of auto); logformaat 4.
