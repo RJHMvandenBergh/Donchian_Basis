@@ -22,14 +22,14 @@ Eenvoudige Donchian-breakout-EA, long en/of short. Een basisbot voor nulmetingen
   Beide uit is niet toegestaan. Zonder Donchian-exit start de SL bij `auto` nog op het Donchian-niveau (`ExitLength`), bij een vaste factor direct op `factor × ATR`.
 - Geen take profit of filters. Test eerst op een demorekening.
 
-## Risicomanagement
+## Positiegrootte (risicomanager)
 | RiskMode | Lotgrootte |
 |---|---|
 | 1. Vaste lotgrootte (standaard) | altijd `Lots` |
-| 2. Max % van de balans | verlies op de stoploss = `RiskPercent` van de balans |
+| 2. Max % van de balans | verlies op de stoploss = `RiskPercent` van de laagste van balans en vermogen (equity) |
 | 3. Max % van de balans op ATR | verlies bij `RiskAtrMultiple × ATR(RiskAtrPeriod)` tegen de positie = `RiskPercent` van de laagste van balans en vermogen (equity) |
 
-- Modus 3 rekent met de laagste van balans en vermogen: open verlies verkleint de lots direct, open winst telt pas na sluiten mee.
+- Modus 2 en 3 rekenen met de laagste van balans en vermogen: open verlies verkleint de lots direct, open winst telt pas na sluiten mee.
 - Modus 3 is bedoeld voor gebruik in een portfolio: elke markt weegt naar zijn beweeglijkheid. De stoploss bepaalt de lotgrootte niet, dus het verlies op de stoploss kan hoger of lager zijn dan `RiskPercent`.
 - Afronding altijd naar beneden. Is het minimumlot te groot voor het risico, dan wordt niet geopend. De lotgrootte is begrensd door het maximumlot en de vrije marge.
 - Gaps, slippage en commissie kunnen het werkelijke verlies groter maken.
@@ -46,11 +46,11 @@ Eenvoudige Donchian-breakout-EA, long en/of short. Een basisbot voor nulmetingen
 | Chandelier | ChandelierMode | auto (of vaste factor) |
 | Chandelier | ChandelierFactor | 3.0 |
 | Chandelier | ChandelierMinStep | 0.10 |
-| Risicomanagement | RiskMode | 1. vaste lotgrootte |
-| Risicomanagement | Lots | 0.10 |
-| Risicomanagement | RiskPercent | 1.0 |
-| Risicomanagement - ATR | RiskAtrPeriod | 14 |
-| Risicomanagement - ATR | RiskAtrMultiple | 1.0 |
+| Positiegrootte | RiskMode | 1. vaste lotgrootte |
+| Positiegrootte | Lots | 0.10 |
+| Positiegrootte | RiskPercent | 1.0 |
+| Positiegrootte - ATR | RiskAtrPeriod | 14 |
+| Positiegrootte - ATR | RiskAtrMultiple | 1.0 |
 | Handel | TradeLong | true |
 | Handel | TradeShort | false |
 | Handel | MagicNumber | 260002 |

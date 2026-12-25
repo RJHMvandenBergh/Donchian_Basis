@@ -27,16 +27,16 @@ input double       ChandelierMinStep = 0.10;    // ChandelierMinStep: SL pas wij
 enum ENUM_RISK_MODE
   {
    RISK_FIXED_LOTS = 0,  // 1. Vaste lotgrootte
-   RISK_PCT_SL     = 1,  // 2. Max % van de balans (op de stoploss)
-   RISK_PCT_ATR    = 2   // 3. Max % van de balans (op ATR, portfolio)
+   RISK_PCT_SL     = 1,  // 2. Max % balans/vermogen (op de stoploss)
+   RISK_PCT_ATR    = 2   // 3. Max % balans/vermogen (op ATR, portfolio)
   };
 
-input group "Risicomanagement"
+input group "Positiegrootte"
 input ENUM_RISK_MODE RiskMode    = RISK_FIXED_LOTS; // RiskMode
 input double         Lots        = 0.10;            // Lots: alleen bij modus 1
-input double         RiskPercent = 1.0;             // RiskPercent: % van de balans, modus 2 en 3
+input double         RiskPercent = 1.0;             // RiskPercent: % van laagste balans/vermogen
 
-input group "Risicomanagement - ATR (alleen modus 3)"
+input group "Positiegrootte - ATR (alleen modus 3)"
 input int            RiskAtrPeriod   = 14;          // RiskAtrPeriod: ATR-periode
 input double         RiskAtrMultiple = 1.0;         // RiskAtrMultiple: x ATR = RiskPercent
 
@@ -488,8 +488,8 @@ ulong OwnPosition()
   }
 
 //+------------------------------------------------------------------+
-//| RISICOMANAGER: lotgrootte voor een nieuwe trade. 0 = niet openen.|
-//| Modus 2: verlies op de stoploss = RiskPercent van de balans.     |
+//| POSITIEGROOTTE: lotgrootte voor een nieuwe trade. 0 = niet openen.|
+//| Modus 2: verlies op de stoploss = RiskPercent. Basis: MIN(bal,eq)|
 //| Modus 3: verlies bij RiskAtrMultiple x ATR tegen = RiskPercent.  |
 //| Er wordt altijd naar beneden afgerond.                           |
 //+------------------------------------------------------------------+
@@ -537,7 +537,7 @@ double TradeLots(const bool isLong, const double sl)
    lots = NormalizeDouble(MathFloor(lots / step + 1e-9) * step, 8);
    if(lots < vmin)
      {
-      PrintFormat("Risico: geen trade, %.2f%% van de balans is te weinig voor het minimum van %.2f lot.", RiskPercent, vmin);
+      PrintFormat("Risico: geen trade, %.2f%% van balans/vermogen is te weinig voor het minimum van %.2f lot.", RiskPercent, vmin);
       return 0;
      }
    return lots;
@@ -887,7 +887,7 @@ string ReadmeText()
    t += "Donchian-breakout op de gekozen grafiek en timeframe. De kanalen bestaan altijd uit **afgesloten bars**. ";
    t += "Met CheckOnTickLevel = true wordt op elke tick de bid met de kanalen vergeleken en direct gehandeld, met maximaal een entry per richting per bar. ";
    t += "Met CheckOnTickLevel = false telt alleen de slotkoers van een bar en wordt uitgevoerd op de open van de volgende bar. ";
-   t += "Er is maximaal een positie tegelijk. De lotgrootte volgt uit RiskMode: fixed_lots (Lots), pct_sl (verlies op de stoploss = RiskPercent van de balans) of pct_atr (verlies bij RiskAtrMultiple x ATR(RiskAtrPeriod) tegen de positie = RiskPercent van de laagste van balans en vermogen (equity); de stoploss kan verder weg liggen). Bij het openen wordt een vaste stoploss gezet op het exit-kanaal (long: laagste low, short: hoogste high van de vorige ExitLength bars). Er is geen take profit. Met UseChandelier = true trailt de stoploss op tickbasis als chandelier stop: factor x ATR(ChandelierPeriod) vanaf de beste koers sinds entry, alleen aanscherpend. Bij ChandelierMode = auto wordt de factor per trade zo gekozen dat de stop op de Donchian-exit start. De SL bij de broker wordt pas gewijzigd bij een verbetering van minstens ChandelierMinStep x ATR; de EA sluit zelf als de koers het exacte niveau raakt.\n\n";
+   t += "Er is maximaal een positie tegelijk. De lotgrootte volgt uit RiskMode: fixed_lots (Lots), pct_sl (verlies op de stoploss = RiskPercent van de laagste van balans en vermogen) of pct_atr (verlies bij RiskAtrMultiple x ATR(RiskAtrPeriod) tegen de positie = RiskPercent van de laagste van balans en vermogen (equity); de stoploss kan verder weg liggen). Bij het openen wordt een vaste stoploss gezet op het exit-kanaal (long: laagste low, short: hoogste high van de vorige ExitLength bars). Er is geen take profit. Met UseChandelier = true trailt de stoploss op tickbasis als chandelier stop: factor x ATR(ChandelierPeriod) vanaf de beste koers sinds entry, alleen aanscherpend. Bij ChandelierMode = auto wordt de factor per trade zo gekozen dat de stop op de Donchian-exit start. De SL bij de broker wordt pas gewijzigd bij een verbetering van minstens ChandelierMinStep x ATR; de EA sluit zelf als de koers het exacte niveau raakt.\n\n";
    t += "Met UseDonchianExit = false vervallen de exits op het kanaal hieronder en sluit alleen de chandelier (UseChandelier moet dan aan staan). Bij auto start de stop nog op het Donchian-niveau; bij een vaste factor direct op factor x ATR.\n\n";
    t += "- **Long instappen** (alleen als TradeLong = true): de koers (of de slotkoers) komt boven de hoogste high van de vorige EntryLength bars.\n";
    t += "- **Long sluiten**: de koers (of de slotkoers) komt onder de laagste low van de vorige ExitLength bars.\n";
