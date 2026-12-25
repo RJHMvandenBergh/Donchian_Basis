@@ -2,7 +2,7 @@
 //| Donchian_Basis.mq5 - standaard Donchian-breakout, long en/of short|
 //| Vaste stoploss op het exit-kanaal. Optioneel chandelier stop.    |
 //+------------------------------------------------------------------+
-#property version "1.61"
+#property version "1.70"
 #include <Trade\Trade.mqh>
 
 input group "Donchian"
@@ -40,6 +40,18 @@ input group "Positiegrootte - ATR (alleen modus 3)"
 input int            RiskAtrPeriod   = 14;          // RiskAtrPeriod: ATR-periode
 input double         RiskAtrMultiple = 1.0;         // RiskAtrMultiple: x ATR = RiskPercent
 
+input group "Filter Choppiness (CI)"
+input bool            UseCI        = false;       // UseCI
+input ENUM_TIMEFRAMES CI_Timeframe = PERIOD_D1;   // CI_Timeframe
+input int             CI_Period    = 250;         // CI_Period
+input double          CI_Level     = 52;          // CI_Level: instappen als CI < niveau
+
+input group "Filter Efficiency Ratio (ER)"
+input bool            UseER        = false;       // UseER
+input ENUM_TIMEFRAMES ER_Timeframe = PERIOD_D1;   // ER_Timeframe
+input int             ER_Period    = 250;         // ER_Period
+input double          ER_Norm      = 0.798;       // ER_Norm: instappen als ER > norm / wortel(periode)
+
 input group "Handel"
 input bool   TradeLong   = true;    // TradeLong
 input bool   TradeShort  = false;   // TradeShort
@@ -57,6 +69,8 @@ datetime longEntryBar  = 0;  // tickmodus: max. een entry per richting per bar
 datetime shortEntryBar = 0;
 int      atrHandle    = INVALID_HANDLE;
 int      riskAtrHandle = INVALID_HANDLE;
+double   g_ci = EMPTY_VALUE, g_er = EMPTY_VALUE;   // EMPTY_VALUE = niet te berekenen
+datetime g_ciBar = 0, g_erBar = 0;                 // bar waarvoor de waarde berekend is
 ulong    chId         = 0;      // positie waarvoor chFactor en chExtreme gelden
 double   chFactor     = 0;
 double   chExtreme    = 0;      // long: hoogste bid, short: laagste ask sinds entry
@@ -68,8 +82,8 @@ bool     chClose      = false;  // de EA sluit vanwege de chandelier
 //| LOGGING (alleen actief met EnableLog = true)                     |
 //| Dit blok leest alleen; het verandert nooit de handelslogica.     |
 //+------------------------------------------------------------------+
-#define EA_VERSION "1.61"
-#define LOG_FORMAT_VERSION "6"
+#define EA_VERSION "1.70"
+#define LOG_FORMAT_VERSION "7"
 
 struct TrackedPos
   {
@@ -79,6 +93,7 @@ struct TrackedPos
    double   lots, entryPrice, signalPrice, atrPoints, spreadPoints, slippagePoints, mfe, mae;
    datetime entryTime, mfeTime, maeTime, signalBar;   // bar waarin de MFE / MAE bereikt werd
    int      entryOffset;
+   double   ci, er;           // filterwaarden bij de instap
   };
 
 TrackedPos g_pos;
@@ -108,7 +123,7 @@ string TradesHeader()
    return "run_id,ticket,direction,lots,entry_time_server,entry_time_utc,exit_time_server,exit_time_utc,"
           "duration_bars,signal_bar_time_server,signal_price,entry_price,slippage_points,exit_price,exit_reason,spread_at_entry_points,"
           "atr14_at_entry_points,mfe_points,mae_points,bars_to_mfe,bars_to_mae,mfe_atr,mae_atr,profit_gross_usd,commission_usd,"
-          "swap_usd,profit_net_usd,balance_after_usd";
+          "swap_usd,profit_net_usd,balance_after_usd,ci_at_entry,er_at_entry";
   }
 
 string DailyHeader() { return "run_id,date,balance_usd,equity_usd,open_positions"; }
@@ -415,7 +430,7 @@ bool LogClosed()
    int shEntry = iBarShift(_Symbol, _Period, g_pos.entryTime, false);
    string barsMfe = full ? IntegerToString(shEntry - iBarShift(_Symbol, _Period, g_pos.mfeTime, false)) : "";
    string barsMae = full ? IntegerToString(shEntry - iBarShift(_Symbol, _Period, g_pos.maeTime, false)) : "";
-   string line = StringFormat("%s,%I64u,%s,%s,%s,%s,%s,%s,%d,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s\n",
+   string line = StringFormat("%s,%I64u,%s,%s,%s,%s,%s,%s,%d,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s",
                               g_runId, g_pos.id, buy ? "buy" : "sell", Num(g_pos.lots, 2),
                               Ts(g_pos.entryTime), Utc(g_pos.entryTime, g_pos.entryOffset), Ts(exitT), Utc(exitT, exitOff),
                               bars,
@@ -429,6 +444,8 @@ bool LogClosed()
                               full ? Num(g_pos.mfe, 1) : "", full ? Num(g_pos.mae, 1) : "", barsMfe, barsMae, mfeA, maeA,
                               Num(gross, 2), Num(comm, 2), Num(swap, 2), Num(gross + comm + swap, 2),
                               Num(AccountInfoDouble(ACCOUNT_BALANCE), 2));
+   line += "," + ((full && g_pos.ci != EMPTY_VALUE) ? Num(g_pos.ci, 2) : "");
+   line += "," + ((full && g_pos.er != EMPTY_VALUE) ? Num(g_pos.er, 4) : "") + "\n";
    AppendText(FTrades(), line);
    g_eaClosing = false;
    return true;
@@ -447,6 +464,12 @@ int OnInit()
    chId      = 0;
    chMoved   = false;
    chClose   = false;
+   g_ci      = EMPTY_VALUE;
+   g_er      = EMPTY_VALUE;
+   g_ciBar   = 0;
+   g_erBar   = 0;
+   if(CI_Period < 2 || ER_Period < 1)
+      return INIT_PARAMETERS_INCORRECT;
    if(!UseDonchianExit && !UseChandelier)
      {
       Print("Geen exit: zet UseDonchianExit of UseChandelier aan.");
@@ -542,6 +565,70 @@ double TradeLots(const bool isLong, const double sl)
       return 0;
      }
    return lots;
+  }
+
+//+------------------------------------------------------------------+
+//| INSTAPFILTERS. Alleen gesloten bars (vanaf shift 1) van de       |
+//| gekozen timeframe. EMPTY_VALUE = niet te berekenen.              |
+//+------------------------------------------------------------------+
+double Choppiness()
+  {
+   MqlRates r[];
+   ArraySetAsSeries(r, true);   // r[0] = laatst gesloten bar
+   if(CopyRates(_Symbol, CI_Timeframe, 1, CI_Period + 1, r) != CI_Period + 1)
+      return EMPTY_VALUE;
+   double sum = 0, high = r[0].high, low = r[0].low;
+   for(int i = 0; i < CI_Period; i++)
+     {
+      sum += MathMax(r[i].high - r[i].low,
+                     MathMax(MathAbs(r[i].high - r[i + 1].close), MathAbs(r[i].low - r[i + 1].close)));
+      high = MathMax(high, r[i].high);
+      low  = MathMin(low, r[i].low);
+     }
+   if(high <= low || sum <= 0)
+      return EMPTY_VALUE;
+   return 100.0 * MathLog10(sum / (high - low)) / MathLog10((double)CI_Period);
+  }
+
+double EfficiencyRatio()
+  {
+   double c[];
+   ArraySetAsSeries(c, true);   // c[0] = laatst gesloten bar
+   if(CopyClose(_Symbol, ER_Timeframe, 1, ER_Period + 1, c) != ER_Period + 1)
+      return EMPTY_VALUE;
+   double path = 0;
+   for(int i = 0; i < ER_Period; i++)
+      path += MathAbs(c[i] - c[i + 1]);
+   if(path <= 0)
+      return EMPTY_VALUE;
+   return MathAbs(c[0] - c[ER_Period]) / path;
+  }
+
+// Rekent alleen opnieuw bij een nieuwe bar van de filter-timeframe.
+void UpdateFilters()
+  {
+   datetime bar = iTime(_Symbol, CI_Timeframe, 0);
+   if(bar != g_ciBar || g_ci == EMPTY_VALUE)
+     {
+      g_ci    = Choppiness();
+      g_ciBar = bar;
+     }
+   bar = iTime(_Symbol, ER_Timeframe, 0);
+   if(bar != g_erBar || g_er == EMPTY_VALUE)
+     {
+      g_er    = EfficiencyRatio();
+      g_erBar = bar;
+     }
+  }
+
+// Staan beide filters aan, dan moeten beide de instap toestaan. Geen waarde = geen instap.
+bool FiltersAllow()
+  {
+   if(UseCI && (g_ci == EMPTY_VALUE || g_ci >= CI_Level))
+      return false;
+   if(UseER && (g_er == EMPTY_VALUE || g_er <= ER_Norm / MathSqrt((double)ER_Period)))
+      return false;
+   return true;
   }
 
 //+------------------------------------------------------------------+
@@ -783,6 +870,13 @@ void OnTick()
          pendEntry = 0;
       else
         {
+         if(UseCI || UseER || EnableLog)
+            UpdateFilters();
+         if(!FiltersAllow())
+           {
+            pendEntry = 0;
+            return;
+           }
          if(EnableLog)
             g_expected = SymbolInfoDouble(_Symbol, pendEntry > 0 ? SYMBOL_ASK : SYMBOL_BID);
          double sl = StopLevel(pendEntry > 0);
@@ -845,6 +939,8 @@ void OnTradeTransaction(const MqlTradeTransaction &t, const MqlTradeRequest &rq,
       g_pos.mfeTime     = g_pos.entryTime;
       g_pos.maeTime     = g_pos.entryTime;
       g_pos.atrPoints   = g_pendAtr;
+      g_pos.ci          = g_ci;
+      g_pos.er          = g_er;
       g_pos.slippagePoints = g_expected > 0 ? (buy ? g_pos.entryPrice - g_expected : g_expected - g_pos.entryPrice) / _Point : 0;
       MqlTick tk;
       if(SymbolInfoTick(_Symbol, tk))
@@ -890,6 +986,7 @@ string ReadmeText()
    t += "Met CheckOnTickLevel = false telt alleen de slotkoers van een bar en wordt uitgevoerd op de open van de volgende bar. ";
    t += "Er is maximaal een positie tegelijk. De lotgrootte volgt uit RiskMode: fixed_lots (Lots), pct_sl (verlies op de stoploss = RiskPercent van de laagste van balans en vermogen) of pct_atr (verlies bij RiskAtrMultiple x ATR(RiskAtrPeriod) tegen de positie = RiskPercent van de laagste van balans en vermogen (equity); de stoploss kan verder weg liggen). Bij het openen wordt een vaste stoploss gezet op het exit-kanaal (long: laagste low, short: hoogste high van de vorige ExitLength bars). Er is geen take profit. Met UseChandelier = true trailt de stoploss op tickbasis als chandelier stop: factor x ATR(ChandelierPeriod) vanaf de beste koers sinds entry, alleen aanscherpend. Bij ChandelierMode = auto wordt de factor per trade zo gekozen dat de stop op de Donchian-exit start. De SL bij de broker wordt pas gewijzigd bij een verbetering van minstens ChandelierMinStep x ATR; de EA sluit zelf als de koers het exacte niveau raakt.\n\n";
    t += "Met UseDonchianExit = false vervallen de exits op het kanaal hieronder en sluit alleen de chandelier (UseChandelier moet dan aan staan). Bij auto start de stop nog op het Donchian-niveau; bij een vaste factor direct op factor x ATR.\n\n";
+   t += "Instapfilters (standaard uit): met UseCI alleen instappen als de Choppiness Index op CI_Timeframe lager is dan CI_Level; met UseER alleen als de Efficiency Ratio op ER_Timeframe hoger is dan ER_Norm / wortel(ER_Period). Beide over gesloten bars; staan beide aan, dan moeten beide het toestaan. Open trades worden er niet door gesloten.\n\n";
    t += "- **Long instappen** (alleen als TradeLong = true): de koers (of de slotkoers) komt boven de hoogste high van de vorige EntryLength bars.\n";
    t += "- **Long sluiten**: de koers (of de slotkoers) komt onder de laagste low van de vorige ExitLength bars.\n";
    t += "- **Short instappen** (alleen als TradeShort = true): de koers (of de slotkoers) komt onder de laagste low van de vorige EntryLength bars.\n";
@@ -915,7 +1012,7 @@ string ReadmeText()
    t += "## runs.csv\n\n";
    t += "| Kolom | Betekenis |\n|---|---|\n";
    t += "| run_id | uniek nummer: starttijd (servertijd) + magic number, in de tester + een willekeurig getal |\n";
-   t += "| log_format_version | versie van de kolomindeling van deze logbestanden (nu 6). Verandert als er kolommen bijkomen of wijzigen, zodat je oude en nieuwe logs kunt onderscheiden |\n";
+   t += "| log_format_version | versie van de kolomindeling van deze logbestanden (nu 7). Verandert als er kolommen bijkomen of wijzigen, zodat je oude en nieuwe logs kunt onderscheiden |\n";
    t += "| start_time_server / start_time_utc | tijdstip van de start (in de tester: begin van de test) |\n";
    t += "| server_gmt_offset_hours | verschil servertijd min UTC in uren bij de start, bijvoorbeeld 2.0 of 3.0 |\n";
    t += "| ea_name / ea_version | naam en versie van de EA |\n";
@@ -958,6 +1055,8 @@ string ReadmeText()
    t += "| commission_usd | rekeningvaluta | commissie en kosten (negatief = kosten) |\n";
    t += "| swap_usd | rekeningvaluta | swap (rente) over de nachten dat de positie openstond |\n";
    t += "| profit_net_usd | rekeningvaluta | profit_gross_usd + commission_usd + swap_usd |\n";
+   t += "| ci_at_entry | 0-100 | Choppiness Index (CI_Timeframe, CI_Period) op het moment van instappen, ook als UseCI uit staat. Lager = meer trend. Leeg = niet te berekenen |\n";
+   t += "| er_at_entry | 0-1 | Efficiency Ratio (ER_Timeframe, ER_Period) op het moment van instappen, ook als UseER uit staat. Hoger = meer trend. Leeg = niet te berekenen |\n";
    t += "| balance_after_usd | rekeningvaluta | saldo direct na het sluiten van de trade |\n\n";
    t += "**Eenheid punt:** de kleinste prijsstap van het symbool (_Point). Bij XAUUSD met twee decimalen is 1 punt 0,01 prijseenheid, dus 30,00 prijsverschil is 3000 punten.\n\n";
    t += "**Rekenvoorbeeld MFE en MAE.** Een buy op 2000,00. Tijdens de trade komt de bid op zijn hoogst op 2030,00 en op zijn laagst op 1990,00; de trade sluit op 2010,00. ";
