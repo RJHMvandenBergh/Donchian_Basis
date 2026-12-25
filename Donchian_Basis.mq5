@@ -2,7 +2,7 @@
 //| Donchian_Basis.mq5 - standaard Donchian-breakout, long en/of short|
 //| Vaste stoploss op het exit-kanaal. Optioneel chandelier stop.    |
 //+------------------------------------------------------------------+
-#property version "1.70"
+#property version "1.71"
 #include <Trade\Trade.mqh>
 
 input group "Donchian"
@@ -82,8 +82,8 @@ bool     chClose      = false;  // de EA sluit vanwege de chandelier
 //| LOGGING (alleen actief met EnableLog = true)                     |
 //| Dit blok leest alleen; het verandert nooit de handelslogica.     |
 //+------------------------------------------------------------------+
-#define EA_VERSION "1.70"
-#define LOG_FORMAT_VERSION "7"
+#define EA_VERSION "1.71"
+#define LOG_FORMAT_VERSION "8"
 
 struct TrackedPos
   {
@@ -114,7 +114,7 @@ string RunsHeader()
   {
    return "run_id,start_time_server,start_time_utc,server_gmt_offset_hours,ea_name,ea_version,log_format_version,mode,"
           "broker,server,account_currency,initial_balance_usd,leverage,symbol,timeframe,digits,point_size,"
-          "contract_size,tick_value,EntryLength,ExitLength,CheckOnTickLevel,UseDonchianExit,UseChandelier,ChandelierPeriod,ChandelierMode,ChandelierFactor,ChandelierMinStep,TradeLong,TradeShort,RiskMode,Lots,RiskPercent,RiskAtrPeriod,RiskAtrMultiple,MagicNumber,"
+          "contract_size,tick_value,EntryLength,ExitLength,CheckOnTickLevel,UseDonchianExit,UseChandelier,ChandelierPeriod,ChandelierMode,ChandelierFactor,ChandelierMinStep,TradeLong,TradeShort,RiskMode,Lots,RiskPercent,RiskAtrPeriod,RiskAtrMultiple,UseCI,CI_Timeframe,CI_Period,CI_Level,UseER,ER_Timeframe,ER_Period,ER_Norm,MagicNumber,"
           "EnableLog,LogPrefix,test_from,test_to";
   }
 
@@ -249,8 +249,10 @@ void WriteRun(const bool tester)
    f += Num(ChandelierMinStep, 2) + ",";
    f += StringFormat("%s,%s,", Bool(TradeLong), Bool(TradeShort));
    f += RiskMode == RISK_PCT_ATR ? "pct_atr," : (RiskMode == RISK_PCT_SL ? "pct_sl," : "fixed_lots,");
-   f += StringFormat("%s,%s,%d,%s,%I64d,%s,%s,", Num(Lots, 2), Num(RiskPercent, 2), RiskAtrPeriod,
-                     Num(RiskAtrMultiple, 2), MagicNumber, Bool(EnableLog), Q(LogPrefix));
+   f += StringFormat("%s,%s,%d,%s,", Num(Lots, 2), Num(RiskPercent, 2), RiskAtrPeriod, Num(RiskAtrMultiple, 2));
+   f += StringFormat("%s,%s,%d,%s,", Bool(UseCI), StringSubstr(EnumToString(CI_Timeframe), 7), CI_Period, Num(CI_Level, 2));
+   f += StringFormat("%s,%s,%d,%s,", Bool(UseER), StringSubstr(EnumToString(ER_Timeframe), 7), ER_Period, Num(ER_Norm, 3));
+   f += StringFormat("%I64d,%s,%s,", MagicNumber, Bool(EnableLog), Q(LogPrefix));
    f += tester ? StringFormat("%s,%s", Ts(g_startServer), Ts(TimeCurrent())) : ",";
    AppendText(FRuns(), f + "\n");
   }
@@ -1025,7 +1027,7 @@ string ReadmeText()
    t += "| point_size | grootte van een punt in prijseenheden, bijvoorbeeld 0.01. Alle kolommen met _points zijn in deze eenheid |\n";
    t += "| contract_size | contractgrootte: eenheden van het instrument per 1,00 lot (bij goud 100 ounce) |\n";
    t += "| tick_value | winst of verlies in rekeningvaluta per 1,00 lot bij een koersverandering van een tick (tick_size, meestal gelijk aan point_size) |\n";
-   t += "| EntryLength, ExitLength, CheckOnTickLevel, UseDonchianExit, UseChandelier, ChandelierPeriod, ChandelierMode, ChandelierFactor, ChandelierMinStep, TradeLong, TradeShort, RiskMode, Lots, RiskPercent, RiskAtrPeriod, RiskAtrMultiple, MagicNumber, EnableLog, LogPrefix | de invoerparameters van de EA, een kolom per parameter met de parameternaam als kolomnaam |\n";
+   t += "| EntryLength, ExitLength, CheckOnTickLevel, UseDonchianExit, UseChandelier, ChandelierPeriod, ChandelierMode, ChandelierFactor, ChandelierMinStep, TradeLong, TradeShort, RiskMode, Lots, RiskPercent, RiskAtrPeriod, RiskAtrMultiple, UseCI, CI_Timeframe, CI_Period, CI_Level, UseER, ER_Timeframe, ER_Period, ER_Norm, MagicNumber, EnableLog, LogPrefix | de invoerparameters van de EA, een kolom per parameter met de parameternaam als kolomnaam |\n";
    t += "| test_from / test_to | alleen in de tester: begin en eind van de test in servertijd. De regel wordt in de tester pas aan het einde van de test geschreven, omdat dan pas bekend is waar de test eindigt |\n\n";
    t += "## trades.csv\n\n";
    t += "Een regel per trade, geschreven zodra de positie volledig gesloten is (ook bij handmatig sluiten in MT5). ";
