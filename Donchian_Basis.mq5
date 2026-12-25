@@ -2,7 +2,7 @@
 //| Donchian_Basis.mq5 - standaard Donchian-breakout, long en/of short|
 //| Vaste stoploss op het exit-kanaal. Optioneel chandelier stop.    |
 //+------------------------------------------------------------------+
-#property version "1.60"
+#property version "1.61"
 #include <Trade\Trade.mqh>
 
 input group "Donchian"
@@ -68,7 +68,7 @@ bool     chClose      = false;  // de EA sluit vanwege de chandelier
 //| LOGGING (alleen actief met EnableLog = true)                     |
 //| Dit blok leest alleen; het verandert nooit de handelslogica.     |
 //+------------------------------------------------------------------+
-#define EA_VERSION "1.60"
+#define EA_VERSION "1.61"
 #define LOG_FORMAT_VERSION "6"
 
 struct TrackedPos
@@ -234,7 +234,8 @@ void WriteRun(const bool tester)
    f += Num(ChandelierMinStep, 2) + ",";
    f += StringFormat("%s,%s,", Bool(TradeLong), Bool(TradeShort));
    f += RiskMode == RISK_PCT_ATR ? "pct_atr," : (RiskMode == RISK_PCT_SL ? "pct_sl," : "fixed_lots,");
-   f += StringFormat("%s,%s,%d,%s,%I64d,%s,%s,", Num(Lots, 2), MagicNumber, Bool(EnableLog), Q(LogPrefix));
+   f += StringFormat("%s,%s,%d,%s,%I64d,%s,%s,", Num(Lots, 2), Num(RiskPercent, 2), RiskAtrPeriod,
+                     Num(RiskAtrMultiple, 2), MagicNumber, Bool(EnableLog), Q(LogPrefix));
    f += tester ? StringFormat("%s,%s", Ts(g_startServer), Ts(TimeCurrent())) : ",";
    AppendText(FRuns(), f + "\n");
   }
